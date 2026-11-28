@@ -12,15 +12,6 @@
 
 static int32_t *p4_scratch_buf = NULL;
 
-int32_t esp_nn_get_softmax_scratch_size_riscv_pie(const int32_t width, const int32_t height)
-{
-    (void) width;
-    (void) height;
-    /* Two 256-entry per-layer LUTs (raw exp + accumulation-scaled exp);
-     * the kernel no longer caches per-row exp values. */
-    return 2 * 256 * 4 + 16;
-}
-
 void esp_nn_set_softmax_scratch_buf_riscv_pie(void *buffer)
 {
     p4_scratch_buf = (int32_t *) buffer;
@@ -90,11 +81,12 @@ void esp_nn_softmax_s8_riscv_pie(const int8_t *input_data,
                 "esp.vld.128.ip q0, x30, 16      \n\t"  /* load first 16, advance */
                 "addi   %[cnt], %[cnt], -1       \n\t"  /* one group already loaded */
                 "beqz   %[cnt], 2f               \n\t"
-                /* zero-overhead loop; end label ON last body insn */
+                /* for (k = 0; k < cnt; k++, p += 16) q0 = max(q0, p[0..15]); */
+                ESP_NN_HWLOOP_BEGIN
                 "esp.lp.setup 0, %[cnt], 1f      \n\t"
                 "esp.vld.128.ip q1, x30, 16      \n\t"  /* load next 16, advance */
-                "1:                              \n\t"
-                "esp.vmax.s8    q0, q0, q1       \n\t"  /* running max */
+                ESP_NN_HWLOOP_LAST("esp.vmax.s8    q0, q0, q1", 3)  /* running max */
+                ESP_NN_HWLOOP_END
                 "2:                              \n\t"
                 /* esp.max.s8.a GPR operand must be x26-x31 (required on S31) */
                 "esp.max.s8.a   q0, x29          \n\t"  /* horizontal reduce */

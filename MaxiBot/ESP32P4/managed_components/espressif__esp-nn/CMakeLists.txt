@@ -35,6 +35,7 @@ if(CONFIG_IDF_TARGET_ESP32S3)
         "src/basic_math/esp_nn_mul_s8_esp32s3.S"
         "src/basic_math/esp_nn_mul_broadcast_s8_esp32s3.S"
         "src/convolution/esp_nn_conv_esp32s3.c"
+        "src/convolution/esp_nn_scratch_sizes_esp32s3.c"
         "src/convolution/esp_nn_conv_s8_1x1_esp32s3.c"
         "src/convolution/esp_nn_conv_s8_3x3_opt_esp32s3.c"
         "src/convolution/esp_nn_depthwise_conv_s8_esp32s3.c"
@@ -50,9 +51,11 @@ if(CONFIG_IDF_TARGET_ESP32S3)
         "src/convolution/esp_nn_depthwise_conv_s16_mult4_esp32s3.S"
         "src/convolution/esp_nn_depthwise_conv_s16_mult8_esp32s3.S"
         "src/fully_connected/esp_nn_fully_connected_esp32s3.c"
+        "src/fully_connected/esp_nn_fc_batch_conv.c"
         "src/fully_connected/esp_nn_fc_s8_mac16_esp32s3.S"
         "src/fully_connected/esp_nn_fully_connected_s8_esp32s3.S"
         "src/fully_connected/esp_nn_fully_connected_per_ch_s8_esp32s3.S"
+        "src/pooling/esp_nn_max_pool_s8_esp32s3.c"
         "src/pooling/esp_nn_max_pool_s8_esp32s3.S"
         "src/pooling/esp_nn_avg_pool_s8_esp32s3.c"
         "src/pooling/esp_nn_avg_pool_s8_esp32s3.S"
@@ -69,8 +72,10 @@ if(CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)
         "src/basic_math/esp_nn_add_s8_riscv_pie.c"
         "src/basic_math/esp_nn_mul_s8_riscv_pie.c"
         "src/convolution/esp_nn_conv_riscv_pie.c"
+        "src/convolution/esp_nn_scratch_sizes_riscv_pie.c"
         "src/convolution/esp_nn_depthwise_conv_riscv_pie.c"
         "src/fully_connected/esp_nn_fully_connected_s8_riscv_pie.c"
+        "src/fully_connected/esp_nn_fc_batch_conv.c"
         "src/pooling/esp_nn_avg_pool_s8_riscv_pie.c"
         "src/pooling/esp_nn_max_pool_s8_riscv_pie.c"
         "src/softmax/esp_nn_softmax_s8_riscv_pie.c")
@@ -86,6 +91,11 @@ if(CONFIG_IDF_TARGET_ESP32S3)
 else()
     target_compile_options(${COMPONENT_LIB} PRIVATE  -O2 -Wno-unused-function)
 endif()
+
+# Kernels run on the caller's task stack, so an array sized from a tensor
+# shape can overflow it on large shapes: any VLA in this component is a build
+# error (-Werror=vla also enables -Wvla).
+target_compile_options(${COMPONENT_LIB} PRIVATE -Werror=vla)
 
 if(CONFIG_NN_SKIP_NUDGE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE SKIP_NUDGE)

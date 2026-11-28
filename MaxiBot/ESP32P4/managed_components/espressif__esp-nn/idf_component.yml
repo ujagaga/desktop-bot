@@ -4,12 +4,13 @@ dependencies:
 description: Optimized NN (Neural Network) functions for Espressif chips
 files:
   exclude:
+  - bench_app
   - test_app
   - tests
 issues: https://github.com/espressif/esp-nn/issues
 repository: git://github.com/espressif/esp-nn.git
 repository_info:
-  commit_sha: 744d48deae6aa4a4d7b93b6a80f548d5298813a4
+  commit_sha: ace42ac7721119cd543fc40ffe719e601fa8f20f
   path: .
 url: https://github.com/espressif/esp-nn
-version: 1.4.2
+version: 1.5.0

@@ -12,12 +12,13 @@
 #include <inttypes.h>
 
 #include <esp_nn.h>
+#include <esp_nn_multicore.h>
+#include "esp_nn_fc_internal.h"
 #include "test_utils.h"
 
 
 void esp_nn_fully_connected_s8_test()
 {
-    uint32_t total_c = 0, total_opt = 0;
     /* prepare data */
     uint16_t row_len = 256 + 8 + 7; /* odd len to test unaligned+left-over */
     const int32_t max_out_ch = 16;
@@ -116,7 +117,7 @@ void esp_nn_fully_connected_s8_test()
                                     NULL, output_c, out_channels, out_offset, out_shift, out_mult,
                                     activation_min, activation_max);
 
-        total_c = profile_c_end();
+        profile_c_end();
         profile_opt_start();
 
         /* Optimized function */
@@ -125,7 +126,7 @@ void esp_nn_fully_connected_s8_test()
                                 activation_min, activation_max);
 
         /* disable profiler */
-        total_opt = profile_opt_end();
+        profile_opt_end();
 
         bool ret = CHECK_EQUAL(output_c, output_opt, out_channels);
         if (ret == false) {
@@ -144,9 +145,8 @@ void esp_nn_fully_connected_s8_test()
 #endif
             goto fc_s8_cleanup;
         }
-        TEST_PASS("[%3d] passed [row_len %"PRIu16", out_ch %"PRIu16", in_off %4"PRId32"]",
+        TEST_PASS("[%3d] passed [row_len %"PRIu16", out_ch %"PRIu16", in_off %4"PRId32"]\n",
                   itr, row_len, out_channels, input_offset);
-        printf("\tcycles: c %8"PRIu32", opt %8"PRIu32"\n", total_c, total_opt);
     }
 
 fc_s8_cleanup:
@@ -166,7 +166,6 @@ fc_s8_cleanup:
 
 void esp_nn_fully_connected_per_ch_s8_test()
 {
-    uint32_t total_c = 0, total_opt = 0;
     /* prepare data */
     uint16_t row_len = 256 + 8 + 7; /* odd len to test unaligned+left-over */
     const int32_t max_out_ch = 16;
@@ -273,7 +272,7 @@ void esp_nn_fully_connected_per_ch_s8_test()
                                     NULL, output_c, out_channels, out_offset, out_shift, out_mult,
                                     activation_min, activation_max);
 
-        total_c = profile_c_end();
+        profile_c_end();
         profile_opt_start();
 
         /* Optimized function */
@@ -282,16 +281,15 @@ void esp_nn_fully_connected_per_ch_s8_test()
                                 activation_min, activation_max);
 
         /* disable profiler */
-        total_opt = profile_opt_end();
+        profile_opt_end();
 
         bool ret = CHECK_EQUAL(output_c, output_opt, out_channels);
         if (ret == false) {
             TEST_FAIL("[%3d] failed\n", itr);
             goto fully_connected_per_ch_cleanup;
         }
-        TEST_PASS("[%3d] passed [row_len %"PRIu16", out_ch %"PRIu16", in_off %4"PRId32"]",
+        TEST_PASS("[%3d] passed [row_len %"PRIu16", out_ch %"PRIu16", in_off %4"PRId32"]\n",
                   itr, row_len, out_channels, input_offset);
-        printf("\tcycles: c %8"PRIu32", opt %8"PRIu32"\n", total_c, total_opt);
 
     fully_connected_per_ch_cleanup:
         if (out_shift) {
@@ -559,7 +557,7 @@ void esp_nn_fully_connected_align_s8_test()
 
     /* Sweep D0: row_len below one SIMD width, where the header now promises
      * correctness too. Misaligned small rows go to ansi, 8-aligned ones reach
-     * the s16 assembly's scalar tail — both need covering. */
+     * the s16 assembly's scalar tail. Both need covering. */
     const uint16_t small_rows[] = {1, 5, 8, 15, 16, 17};
     printf("-- sweep D0: small row_len, out_ch 2, input off 0/1/8 --\n");
     for (int i = 0; i < (int)(sizeof(small_rows) / sizeof(small_rows[0])); i++) {
@@ -619,196 +617,105 @@ fc_align_cleanup:
 }
 
 /**
- * Performance and bit-exactness guard for esp-nn#36.
- *
- * That regression was a scalar O(out_channels * row_len) filter-sum added to the
- * FC fast path: every correctness test passed while the kernel got ~4x slower,
- * so nothing caught it. A fixed cycles-per-MAC ceiling is a poor tripwire here
- * because the achievable rate varies hugely with shape (a 20x128 layer costs
- * ~6.8 cyc/MAC even on the fused assembly). Instead this measures both paths in
- * the same run and asserts the dispatcher's choice is never materially worse
- * than the fused s16 assembly, which is the pre-1.2.1 behaviour and therefore
- * the floor we must not fall below.
- *
- * Correctness is checked first at every channel against the ansi reference: a
- * faster kernel that is not bit-exact is worthless.
+ * Large layers on both sides of the ESP32-S3 dot-product threshold (row_len
+ * 256), with 16-byte aligned operands (the fast paths) and with operands at
+ * 8 mod 16 (the s16 assembly). Every channel must match the reference.
+ * bench_app times the same shapes.
  */
-#define FC_PERF_ITERS       10
-#define FC_PERF_TOLERANCE   1.10f   /* allow 10% for dispatch + measurement noise */
-
-/* The io==0 case guards the second dispatch regime: with no correction pass the
- * dot path wins from row_len ~64, so at 128x256 the dispatcher must pick it and
- * beat the assembly outright (measured 0.68x). Found in self-review: a rule
- * gating on row_len alone sent io==0 mid rows to the assembly, a 1.5x loss.
- * Only the S3 dispatcher has this choice to make; elsewhere the misaligned call
- * is the same kernel with a load penalty, so only the generic bound applies. */
-#ifdef CONFIG_IDF_TARGET_ESP32S3
-#define FC_PERF_IO0_MAX     0.90f
-#else
-#define FC_PERF_IO0_MAX     FC_PERF_TOLERANCE
-#endif
-
-void esp_nn_fully_connected_perf_test()
+void esp_nn_fully_connected_large_s8_test()
 {
-    /* Spans both regimes: row_len >= 256 takes the dot path, below it the
-     * dispatcher should fall back to the assembly. */
-    const struct { const char *name; uint16_t row_len; uint16_t out_ch;
-                   int32_t io; float max_ratio; } cases[] = {
-        { "256x256",     256, 256, -3, FC_PERF_TOLERANCE },
-        { "512x128",     512, 128, -3, FC_PERF_TOLERANCE },
-        { "320x320",     320, 320, -3, FC_PERF_TOLERANCE },
-        { "128x256",     128, 256, -3, FC_PERF_TOLERANCE },
-        { " 64x256",      64, 256, -3, FC_PERF_TOLERANCE },
-        { "128x256 io0", 128, 256,  0, FC_PERF_IO0_MAX },
+    const struct { uint16_t row_len; uint16_t out_ch; int32_t io; } cases[] = {
+        { 256, 256, -3 },
+        { 512, 128, -3 },
+        { 320, 320, -3 },
+        { 128, 256, -3 },
+        {  64, 256, -3 },
+        { 128, 256,  0 },
     };
     const int32_t filter_offset = 0;    /* symmetric weights, as real int8 models */
     const int32_t out_mult = 1355715584, out_shift = -6;
-    int advisory = 0;
 
     printf("\n######## Running %s ##########\n", __FUNCTION__);
 
     for (int c = 0; c < (int)(sizeof(cases) / sizeof(cases[0])); c++) {
         const uint16_t row_len = cases[c].row_len, out_ch = cases[c].out_ch;
         const int32_t input_offset = cases[c].io;
-        /* +32 slack so the operands can be pushed off 16-byte alignment below */
+        /* +32 slack so the operands can be pushed off 16-byte alignment */
         int8_t *input_raw  = ESP_NN_TEST_ALLOC(row_len + 32);
         int8_t *filter_raw = ESP_NN_TEST_ALLOC((size_t)row_len * out_ch + 32);
-        int8_t *in2_raw    = ESP_NN_TEST_ALLOC(row_len + 32);
-        int8_t *filt2_raw  = ESP_NN_TEST_ALLOC((size_t)row_len * out_ch + 32);
         int8_t *out_raw    = ESP_NN_TEST_ALLOC(out_ch + 16);
         int8_t *ref        = ESP_NN_TEST_ALLOC(out_ch);
         int32_t *bias      = ESP_NN_TEST_ALLOC(out_ch * sizeof(int32_t));
-        if (!input_raw || !filter_raw || !in2_raw || !filt2_raw || !out_raw || !ref || !bias) {
-            TEST_SKIP("[%s] allocation failed\n", cases[c].name);
-            goto perf_cleanup;
+        if (!input_raw || !filter_raw || !out_raw || !ref || !bias) {
+            TEST_SKIP("[%3dx%3d io %d] allocation failed\n", row_len, out_ch, (int) input_offset);
+            goto large_cleanup;
         }
-        /* 16-byte align, as TFLite Micro's arena does. Plain malloc is 4-byte
-         * aligned, which makes the dispatcher bail to the ansi reference and
-         * would measure the wrong path entirely (~10 cyc/MAC). */
-        int8_t *input  = (int8_t *)(((uintptr_t)input_raw  + 15) & ~(uintptr_t)15);
-        int8_t *filter = (int8_t *)(((uintptr_t)filter_raw + 15) & ~(uintptr_t)15);
-        int8_t *out    = (int8_t *)(((uintptr_t)out_raw    + 15) & ~(uintptr_t)15);
+        int8_t *out = (int8_t *)(((uintptr_t)out_raw + 15) & ~(uintptr_t)15);
 
-        for (int i = 0; i < row_len; i++) {
-            input[i] = rand() % 256 - 128;
-        }
-        for (int i = 0; i < row_len * out_ch; i++) {
-            filter[i] = rand() % 256 - 128;
-        }
         for (int i = 0; i < out_ch; i++) {
             bias[i] = (rand() % 256 - 128) * 64;
         }
-
-        /* --- bit-exactness at every channel --- */
-        esp_nn_fully_connected_s8(input, input_offset, row_len, filter, filter_offset,
-                                  bias, out, out_ch, 0, out_shift, out_mult, -128, 127);
-        esp_nn_fully_connected_s8_ansi(input, input_offset, row_len, filter, filter_offset,
-                                       bias, ref, out_ch, 0, out_shift, out_mult, -128, 127);
-        if (!CHECK_EQUAL(out, ref, out_ch)) {
-            int bad = 0, first = -1;
-            for (int i = 0; i < out_ch; i++) {
-                if (out[i] != ref[i]) {
-                    bad++;
-                    if (first < 0) {
-                        first = i;
-                    }
-                }
+        /* Offset 0 is 16-byte aligned (TFLite Micro's arena); 8 sends the
+         * ESP32-S3 dispatcher to its s16 assembly. */
+        for (int off = 0; off <= 8; off += 8) {
+            int8_t *input  = (int8_t *)(((uintptr_t)input_raw  + 15) & ~(uintptr_t)15) + off;
+            int8_t *filter = (int8_t *)(((uintptr_t)filter_raw + 15) & ~(uintptr_t)15) + off;
+            for (int i = 0; i < row_len; i++) {
+                input[i] = rand() % 256 - 128;
             }
-            TEST_FAIL("[%s] NOT BIT-EXACT vs ansi: %d/%d channels, first ch %d "
-                      "(opt %d, ref %d)\n",
-                      cases[c].name, bad, out_ch, first, out[first], ref[first]);
-            goto perf_cleanup;
-        }
-
-        /* --- dispatcher's chosen path --- */
-        profile_opt_start();
-        for (int it = 0; it < FC_PERF_ITERS; it++) {
+            for (int i = 0; i < row_len * out_ch; i++) {
+                filter[i] = rand() % 256 - 128;
+            }
+            esp_nn_fully_connected_s8_ansi(input, input_offset, row_len, filter, filter_offset,
+                                           bias, ref, out_ch, 0, out_shift, out_mult, -128, 127);
+            profile_opt_start();
             esp_nn_fully_connected_s8(input, input_offset, row_len, filter, filter_offset,
                                       bias, out, out_ch, 0, out_shift, out_mult, -128, 127);
+            profile_opt_end();
+            if (!CHECK_EQUAL(out, ref, out_ch)) {
+                TEST_FAIL("[%3dx%3d io %d, operands at %d mod 16] failed\n",
+                          row_len, out_ch, (int) input_offset, off);
+            } else {
+                TEST_PASS("[%3dx%3d io %d, operands at %d mod 16] passed\n",
+                          row_len, out_ch, (int) input_offset, off);
+            }
         }
-        uint32_t chosen = profile_opt_end();
 
-        /* --- fused s16 assembly, the floor. Reached by defeating both fast-path
-         * alignment conditions; the input stays 8-aligned, which that assembly
-         * requires. --- */
-        /* Offset from the ALIGNED pointers, not the raw malloc'd ones: malloc is
-         * only 4-byte aligned, so raw+8 is not reliably 8-aligned and the call
-         * would fall through to the ansi reference instead of the assembly,
-         * making this comparison vacuous. Copy into separate buffers - deriving
-         * these from the same allocation and memcpy'ing would overlap, which is
-         * undefined behaviour. */
-        int8_t *in_off = (int8_t *)(((uintptr_t)in2_raw + 15) & ~(uintptr_t)15) + 8;
-        int8_t *filt_off = (int8_t *)(((uintptr_t)filt2_raw + 15) & ~(uintptr_t)15) + 8;
-        memcpy(in_off, input, row_len);
-        memcpy(filt_off, filter, (size_t)row_len * out_ch);
-        esp_nn_fully_connected_s8(in_off, input_offset, row_len, filt_off, filter_offset,
-                                  bias, out, out_ch, 0, out_shift, out_mult, -128, 127);
-        profile_opt_start();
-        for (int it = 0; it < FC_PERF_ITERS; it++) {
-            esp_nn_fully_connected_s8(in_off, input_offset, row_len, filt_off, filter_offset,
-                                      bias, out, out_ch, 0, out_shift, out_mult, -128, 127);
-        }
-        uint32_t asm_floor = profile_opt_end();
-
-        /* Bit-exactness is the verdict; the dispatch-vs-assembly ratio below is
-         * advisory (a regression signal on hardware, noise under emulation). */
-        TEST_PASS("[%s] bit-exact vs ansi\n", cases[c].name);
-        /* Compare by cross-multiplication and report hundredths: nano-printf,
-         * the default C library on some targets, has no float conversions. */
-        const uint32_t max_x100 = (uint32_t) (cases[c].max_ratio * 100.0f + 0.5f);
-        bool ok = (uint64_t) chosen * 100 <= (uint64_t) max_x100 * asm_floor;
-        const uint32_t ratio_x100 = asm_floor
-                ? (uint32_t) (((uint64_t) chosen * 100 + asm_floor / 2) / asm_floor) : 0;
-        if (!ok) {
-            advisory++;
-        }
-        printf("%s[%s] chosen %8"PRIu32" cyc, asm floor %8"PRIu32" cyc, %"PRIu32".%02"PRIu32"x  %s%s\n",
-               ok ? ANSI_COLOR_GREEN : ANSI_COLOR_RED, cases[c].name,
-               chosen / FC_PERF_ITERS, asm_floor / FC_PERF_ITERS,
-               ratio_x100 / 100, ratio_x100 % 100,
-               ok ? "ok" : "SLOWER THAN THE ASSEMBLY (advisory)", ANSI_COLOR_RESET);
-
-    perf_cleanup:
-        if (input_raw) {
-            free(input_raw);
-        }
-        if (filter_raw) {
-            free(filter_raw);
-        }
-        if (in2_raw) {
-            free(in2_raw);
-        }
-        if (filt2_raw) {
-            free(filt2_raw);
-        }
-        if (out_raw) {
-            free(out_raw);
-        }
-        if (ref) {
-            free(ref);
-        }
-        if (bias) {
-            free(bias);
-        }
-    }
-    if (advisory) {
-        printf(ANSI_COLOR_YELLOW"%s: %d advisory ratio miss(es), not counted\n"ANSI_COLOR_RESET,
-               __FUNCTION__, advisory);
+    large_cleanup:
+        free(input_raw);
+        free(filter_raw);
+        free(out_raw);
+        free(ref);
+        free(bias);
     }
 }
 
 void esp_nn_fully_connected_per_ch_s8_batch_test()
 {
     printf("\n######## Running %s ##########\n", __FUNCTION__);
-    /* (batches, row_len, out_ch, input_offset). row_len a multiple of 16 keeps
-     * the s8 fast path; 33 exercises the scalar tail; in_off 0 skips the
-     * correction pass. Batched output must match the per-row reference exactly. */
-    const struct { int batches, row_len, out_ch; int32_t in_off; } cfg[] = {
-        { 48, 160, 32,  5 },   /* conformer FFN-d1 shape */
-        { 48,  64, 16,  0 },   /* input_offset 0 */
-        {  8,  80,  8, -3 },
-        {  4,  33,  5,  7 },   /* non-multiple-of-16 row_len -> scalar tail */
-        {  1, 128, 12, 11 },   /* single row */
+    /* (batches, row_len, out_ch, input_offset, input misalign, filter misalign).
+     * row_len a multiple of 16 keeps the s8 fast path; 33 exercises the scalar
+     * tail and, since its rows then start at differing offsets, mixed row
+     * alignments; in_off 0 skips the correction.  Batching is only eligible
+     * when the fast path is, so a misaligned input (or filter) must
+     * transparently fall back to the per-row kernel instead of reading
+     * garbage.  Batched output must match the per-row ANSI reference. */
+    const struct {
+        int batches, row_len, out_ch;
+        int32_t in_off;
+        int in_align, f_align;
+    } cfg[] = {
+        { 48, 160, 32,  5, 0,  0 },   /* conformer FFN-d1 shape */
+        { 48,  64, 16,  0, 0,  0 },   /* input_offset 0 */
+        {  8,  80,  8, -3, 0,  0 },
+        {  4,  33,  5,  7, 0,  0 },   /* non-multiple-of-16 row_len -> scalar tail */
+        {  1, 128, 12, 11, 0,  0 },   /* single row */
+        {  4,  64,  8,  5, 8,  4 },   /* neither operand 16-aligned: per-row s16 fallback */
+        {  4,  64,  8, -3, 4,  4 },   /* input 4-mod-8: per-row ANSI fallback */
+        {  4,  64,  8,  5, 0,  4 },   /* fast path, unaligned filter rows */
+        {  4,  64,  8, -3, 8,  0 },   /* fast path, filter supplied as aligned operand */
+        {  4,  64, 128,  5, 8, 12 },  /* wide out_ch + both misaligned (fallback) */
+        {  4,  64, 128,  5, 0,  0 },  /* wide out_ch fast path: the VLA shape */
     };
     const int n_cfg = (int)(sizeof(cfg) / sizeof(cfg[0]));
     const int32_t activation_min = -128, activation_max = 127;
@@ -817,9 +724,11 @@ void esp_nn_fully_connected_per_ch_s8_batch_test()
     for (int c = 0; c < n_cfg; c++) {
         const int B = cfg[c].batches, row_len = cfg[c].row_len, out_ch = cfg[c].out_ch;
         const int32_t input_offset = cfg[c].in_off;
+        const int in_align = cfg[c].in_align;
+        const int f_align  = cfg[c].f_align;
 
-        int8_t  *in_o  = ESP_NN_TEST_ALLOC(B * row_len + 16);
-        int8_t  *flt_o = ESP_NN_TEST_ALLOC(row_len * out_ch + 16);
+        int8_t  *in_o  = ESP_NN_TEST_ALLOC(B * row_len + 32);          /* + align/misalign */
+        int8_t  *flt_o = ESP_NN_TEST_ALLOC(row_len * out_ch + 32);
         int8_t  *ob_o  = ESP_NN_TEST_ALLOC(B * out_ch + 16);
         int8_t  *or_o  = ESP_NN_TEST_ALLOC(B * out_ch + 16);
         int32_t *out_mult  = ESP_NN_TEST_ALLOC(out_ch * sizeof(int32_t));
@@ -828,8 +737,8 @@ void esp_nn_fully_connected_per_ch_s8_batch_test()
             TEST_SKIP("%s alloc failed\n", __FUNCTION__);
             goto fc_batch_cleanup;
         }
-        int8_t *input       = (int8_t *)(((uintptr_t)in_o  + 15) & ~(uintptr_t)15);
-        int8_t *filter      = (int8_t *)(((uintptr_t)flt_o + 15) & ~(uintptr_t)15);
+        int8_t *input       = (int8_t *)((((uintptr_t)in_o  + 15) & ~(uintptr_t)15) + in_align);
+        int8_t *filter      = (int8_t *)((((uintptr_t)flt_o + 15) & ~(uintptr_t)15) + f_align);
         int8_t *out_batched = (int8_t *)(((uintptr_t)ob_o  + 15) & ~(uintptr_t)15);
         int8_t *out_ref     = (int8_t *)(((uintptr_t)or_o  + 15) & ~(uintptr_t)15);
 
@@ -853,13 +762,517 @@ void esp_nn_fully_connected_per_ch_s8_batch_test()
         }
 
         if (CHECK_EQUAL(out_ref, out_batched, B * out_ch) == false) {
-            TEST_FAIL("[%3d] failed [B %d, row_len %d, out_ch %d]\n",
-                   c, B, row_len, out_ch);
+            TEST_FAIL("[%3d] failed [B %d, row_len %d, out_ch %d, in_align %d, f_align %d]\n",
+                   c, B, row_len, out_ch, in_align, f_align);
         } else {
-            TEST_PASS("[%3d] passed [B %d, row_len %d, out_ch %d, in_off %"PRId32"]\n",
-                   c, B, row_len, out_ch, input_offset);
+            TEST_PASS("[%3d] passed [B %d, row_len %d, out_ch %d, in_off %"PRId32", in_align %d, f_align %d]\n",
+                   c, B, row_len, out_ch, input_offset, in_align, f_align);
         }
     fc_batch_cleanup:
         free(in_o); free(flt_o); free(ob_o); free(or_o); free(out_mult); free(out_shift);
+    }
+}
+
+/* The scratch batch call takes the 1x1 path exactly when
+ * esp_nn_fc_per_ch_s8_batch_via_conv() returns 1. That function exists
+ * only on S3, P4 and S31. */
+#if defined(CONFIG_NN_OPTIMIZED) && (defined(CONFIG_IDF_TARGET_ESP32S3) || \
+        defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32S31))
+#define FC_1X1_VIA_CONV(...) esp_nn_fc_per_ch_s8_batch_via_conv(__VA_ARGS__)
+#else
+/* Other targets have no 1x1 path. A function, not a macro returning 0, so
+ * the arguments still count as used. */
+static int fc_1x1_no_conv(const int8_t *input, int32_t input_offset,
+                          uint16_t row_len, const int8_t *filter,
+                          int32_t filter_offset, const int32_t *bias,
+                          int8_t *out, uint16_t out_ch, int32_t out_offset,
+                          const int32_t *out_shift, const int32_t *out_mult,
+                          int32_t act_min, int32_t act_max, int32_t batches,
+                          void *scratch, size_t scratch_size)
+{
+    return 0;
+}
+#define FC_1X1_VIA_CONV(...) fc_1x1_no_conv(__VA_ARGS__)
+#endif
+
+/* A weight zero-point of 0 is the same product as a 1x1 convolution.
+ * expect_s3 is that path with one core, expect_s3_dual is that path after
+ * esp_nn_dual_core_enable(), and expect_p4 and expect_other are the other
+ * two targets. Optimized ESP32-P4 and ESP32-S31 both use expect_p4.
+ * 1 means the 1x1 convolution. The numbers are written on the
+ * row. A batch of 1 or 2 whose row length is not a multiple of 8 stays on
+ * fully connected even when the worker is active. Scratch mode is 0 none,
+ * 1 a scratch argument of the required size, 2 one byte short, 3 only the
+ * convolution setter, which the scratch batch call does not read. */
+static void fc_1x1_arm(int scratch_mode, void *scratch, int scratch_bytes,
+                       void **arg, size_t *arg_size)
+{
+    *arg = NULL;
+    *arg_size = 0;
+    if (scratch_mode == 1) {
+        *arg = scratch;
+        *arg_size = (size_t) scratch_bytes;
+    } else if (scratch_mode == 2) {
+        *arg = scratch;
+        *arg_size = (size_t) scratch_bytes - 1;
+    } else if (scratch_mode == 3) {
+        esp_nn_set_conv_scratch_buf(scratch);
+    } else {
+        esp_nn_set_conv_scratch_buf(NULL);
+    }
+}
+
+void esp_nn_fully_connected_per_ch_s8_batch_1x1_test(void)
+{
+    printf("\n######## Running %s ##########\n", __FUNCTION__);
+    static const struct {
+        const char *name;
+        int batches, row_len, out_ch;
+        int32_t in_off, filt_off;
+        int misalign_input;
+        int misalign_filter;
+        int scratch_mode;
+        int with_bias;
+        int clamp;
+        int expect_s3;
+        int expect_s3_dual;
+        int expect_p4;
+        int expect_other;
+    } cfg[] = {
+        { "m16_k64_n64",       16,  64,  64, 128, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1 },
+        { "m32_k64_n128",      32,  64, 128, 128, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1 },
+        { "m4_k128_n192",       4, 128, 192, 128, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1 },
+        { "m4_k128_n200",       4, 128, 200, 128, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1 },
+        { "m64_k128_n256",     64, 128, 256, 128, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1 },
+        { "m48_k160_n32",      48, 160,  32,   5, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1 },
+        { "filt7_m16_k64_n64", 16,  64,  64, 128, 7, 0, 0, 1, 1, 0, 0, 0, 0, 0 },
+        { "misalign_m16_k64_n64", 16, 64, 64, 128, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0 },
+        { "noscratch_m16_k64_n64", 16, 64, 64, 128, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+        { "tiny_m2_k32_n32",    2,  32,  32, 128, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0 },
+        { "edge_m3_k8_n8",      3,   8,   8, 128, 0, 0, 0, 1, 1, 0, 1, 1, 1, 0 },
+        { "odd_m3_k40_n8",      3,  40,   8, 128, 0, 0, 0, 1, 1, 0, 1, 1, 1, 0 },
+        { "out4_m4_k64_n4",     4,  64,   4, 128, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0 },
+        { "m1_k8_n4",           1,   8,   4, 128, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0 },
+        { "odd_m1_k40_n4",      1,  40,   4,   5, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0 },
+        { "dual_m1_k128_n256",  1, 128, 256, 128, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0 },
+        { "dual_m2_k256_n128",  2, 256, 128, 128, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0 },
+        { "oddrow_m1_k41_n640", 1,  41, 640, 128, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0 },
+        { "nodual_m2_k128_n32", 2, 128,  32, 128, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0 },
+        { "below_m4_k7_n16",    4,   7,  16, 128, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0 },
+        { "s3out_m4_k16_n7",    4,  16,   7, 128, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0 },
+        { "nobias_m4_k64_n16",  4,  64,  16, 128, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1 },
+        { "clamp_m4_k16_n16",   4,  16,  16, 128, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0 },
+        { "short_m16_k64_n64", 16,  64,  64, 128, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0 },
+        { "unsized_m16_k64_n64", 16, 64, 64, 128, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0 },
+        { "misfilt_m16_k64_n64", 16, 64, 64, 128, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0 },
+        { "zero_in_m4_k8_n8",   4,   8,   8,   0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 0 },
+        { "inoff_m3_k9_n8",     3,   9,   8,   5, 0, 0, 0, 1, 1, 0, 1, 1, 1, 0 },
+    };
+    const int n_cfg = (int) (sizeof(cfg) / sizeof(cfg[0]));
+    const int32_t out_offset = 5;
+    const int dual = esp_nn_dual_core_active() ? 1 : 0;
+
+    for (int c = 0; c < n_cfg; c++) {
+        const int B = cfg[c].batches;
+        const int row_len = cfg[c].row_len;
+        const int out_ch = cfg[c].out_ch;
+        const int prefix = cfg[c].misalign_input ? 1 : 0;
+        const int filt_prefix = cfg[c].misalign_filter ? 1 : 0;
+        const int32_t activation_min = cfg[c].clamp ? -20 : -128;
+        const int32_t activation_max = cfg[c].clamp ? 20 : 127;
+#if defined(CONFIG_NN_OPTIMIZED) && defined(CONFIG_IDF_TARGET_ESP32S3)
+        const int expect = dual ? cfg[c].expect_s3_dual : cfg[c].expect_s3;
+#elif defined(CONFIG_NN_OPTIMIZED) && \
+        (defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32S31))
+        const int expect = cfg[c].expect_p4;
+#else
+        const int expect = cfg[c].expect_other;
+#endif
+        uint32_t seed = 2166136261u;
+        const char *np = cfg[c].name;
+        while (*np) {
+            seed ^= (uint8_t) *np++;
+            seed *= 16777619u;
+        }
+
+        int8_t *in_o = NULL, *flt_o = NULL, *ob_o = NULL, *or_o = NULL;
+        int32_t *out_mult = NULL, *out_shift = NULL, *bias = NULL;
+        void *scratch_raw = NULL;
+        void *scratch = NULL;
+        int scratch_bytes = 0;
+        int8_t *input = NULL, *filter = NULL, *out_batched = NULL, *out_ref = NULL;
+
+        in_o = ESP_NN_TEST_ALLOC((size_t) B * row_len + 32 + prefix);
+        flt_o = ESP_NN_TEST_ALLOC((size_t) row_len * out_ch + 32 + filt_prefix);
+        ob_o = ESP_NN_TEST_ALLOC((size_t) B * out_ch + 32);
+        or_o = ESP_NN_TEST_ALLOC((size_t) B * out_ch + 32);
+        out_mult = ESP_NN_TEST_ALLOC((size_t) out_ch * sizeof(int32_t));
+        out_shift = ESP_NN_TEST_ALLOC((size_t) out_ch * sizeof(int32_t));
+        if (cfg[c].with_bias) {
+            bias = ESP_NN_TEST_ALLOC((size_t) out_ch * sizeof(int32_t));
+        }
+        if (!in_o || !flt_o || !ob_o || !or_o || !out_mult || !out_shift ||
+                (cfg[c].with_bias && !bias)) {
+            TEST_SKIP("[%s] alloc failed\n", cfg[c].name);
+            goto case_cleanup;
+        }
+        input = (int8_t *) (((uintptr_t) in_o + 15) & ~(uintptr_t) 15);
+        input += prefix;
+        filter = (int8_t *) (((uintptr_t) flt_o + 15) & ~(uintptr_t) 15);
+        filter += filt_prefix;
+        out_batched = (int8_t *) (((uintptr_t) ob_o + 15) & ~(uintptr_t) 15);
+        out_ref = (int8_t *) (((uintptr_t) or_o + 15) & ~(uintptr_t) 15);
+
+        for (int i = 0; i < B * row_len; i++) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            input[i] = (int8_t) ((int) (seed % 256) - 128);
+        }
+        for (int i = 0; i < row_len * out_ch; i++) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            filter[i] = (int8_t) ((int) (seed % 256) - 128);
+        }
+        for (int i = 0; i < out_ch; i++) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            out_mult[i] = INT32_MAX / row_len + (int32_t) (seed % 1000);
+            out_shift[i] = -8;
+            if (bias) {
+                bias[i] = (int32_t) (seed % 21) - 10;
+            }
+        }
+
+#if defined(CONFIG_NN_OPTIMIZED) && defined(CONFIG_IDF_TARGET_ESP32S3)
+        esp_nn_set_conv_preferred_scratch_buf_esp32s3(NULL, 0);
+#endif
+        if (cfg[c].scratch_mode != 0) {
+            data_dims_t in_dims = { .width = 1, .height = B, .channels = row_len };
+            data_dims_t filt_dims = { .width = 1, .height = 1, .channels = row_len };
+            data_dims_t out_dims = { .width = 1, .height = B, .channels = out_ch };
+            conv_params_t conv_params = {
+                .in_offset = cfg[c].in_off,
+                .out_offset = out_offset,
+                .stride = { .width = 1, .height = 1 },
+                .padding = { .width = 0, .height = 0 },
+                .dilation = { .width = 1, .height = 1 },
+                .activation = { .min = activation_min, .max = activation_max },
+            };
+            scratch_bytes = esp_nn_get_conv_scratch_size(&in_dims, &filt_dims,
+                                                         &out_dims, &conv_params);
+            if (scratch_bytes < 0) {
+                scratch_bytes = 0;
+            }
+            if (cfg[c].scratch_mode == 2 && scratch_bytes <= 0) {
+                /* ANSI and the generic targets report no workspace, so there
+                 * is no short buffer to check. A nonzero size still runs. */
+                TEST_SKIP("[%s] scratch size is 0\n", cfg[c].name);
+                goto case_cleanup;
+            }
+#if IDF_HEAP_CAPS
+            scratch_raw = heap_caps_malloc((size_t) scratch_bytes + 32,
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#endif
+            if (!scratch_raw) {
+                scratch_raw = ESP_NN_TEST_ALLOC((size_t) scratch_bytes + 32);
+            }
+            if (!scratch_raw) {
+                TEST_SKIP("[%s] scratch alloc failed\n", cfg[c].name);
+                goto case_cleanup;
+            }
+            scratch = (void *) (((uintptr_t) scratch_raw + 15) & ~(uintptr_t) 15);
+        }
+
+        for (int b = 0; b < B; b++) {
+            esp_nn_fully_connected_per_ch_s8_ansi(
+                    input + b * row_len, cfg[c].in_off, row_len, filter,
+                    cfg[c].filt_off, bias, out_ref + b * out_ch, out_ch,
+                    out_offset, out_shift, out_mult, activation_min, activation_max);
+        }
+
+        void *arg = NULL;
+        size_t arg_size = 0;
+        fc_1x1_arm(cfg[c].scratch_mode, scratch, scratch_bytes, &arg, &arg_size);
+        profile_opt_start();
+        esp_nn_fully_connected_per_ch_s8_batch_scratch(
+                input, cfg[c].in_off, row_len, filter, cfg[c].filt_off, bias,
+                out_batched, out_ch, out_offset, out_shift, out_mult,
+                activation_min, activation_max, B, arg, arg_size);
+        profile_opt_end();
+
+        int mismatch = 0;
+        const int n_out = B * out_ch;
+        for (int i = 0; i < n_out; i++) {
+            if (out_ref[i] != out_batched[i]) {
+                mismatch++;
+            }
+        }
+
+        /* The outputs match on either path. Ask the same function the scratch
+         * call uses. On S3, P4, and S31 that return has to match expect, so a
+         * missed 1x1 dispatch fails. Other builds have no 1x1 path. */
+        const int took = FC_1X1_VIA_CONV(
+                input, cfg[c].in_off, row_len, filter, cfg[c].filt_off, bias,
+                out_batched, out_ch, out_offset, out_shift, out_mult,
+                activation_min, activation_max, B, arg, arg_size);
+#if defined(CONFIG_NN_OPTIMIZED) && \
+        (defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32P4) || \
+         defined(CONFIG_IDF_TARGET_ESP32S31))
+        const int path_fail = (took != expect);
+#else
+        const int path_fail = (took != 0);
+#endif
+        printf("FC_BATCH_1X1 name=%s mismatch=%d expect=%d path=%d dual=%d\n",
+               cfg[c].name, mismatch, expect, took, dual);
+        if (mismatch != 0) {
+            TEST_FAIL("[%s] failed, %d of %d outputs differ\n",
+                      cfg[c].name, mismatch, n_out);
+        } else if (path_fail) {
+            TEST_FAIL("[%s] path=%d expect=%d\n", cfg[c].name, took, expect);
+        } else {
+            TEST_PASS("[%s] passed\n", cfg[c].name);
+        }
+
+    case_cleanup:
+        esp_nn_set_conv_scratch_buf(NULL);
+        free(in_o);
+        free(flt_o);
+        free(ob_o);
+        free(or_o);
+        free(out_mult);
+        free(out_shift);
+        free(bias);
+        free(scratch_raw);
+    }
+
+    /* Conv height is uint16_t. A batch of 65536 must stay off the 1x1 path.
+     * The buffers are 16 rows; the oversized count is only an argument. */
+    {
+        const int row = 64;
+        const int out_ch = 64;
+        const int batch_ok = 16;
+        const int32_t batches_hi = (int32_t) UINT16_MAX + 1;
+        int8_t *in_o = NULL, *flt_o = NULL, *out_o = NULL;
+        int32_t *mult = NULL, *shift = NULL;
+        void *scratch_raw = NULL;
+
+        in_o = ESP_NN_TEST_ALLOC((size_t) batch_ok * row + 32);
+        flt_o = ESP_NN_TEST_ALLOC((size_t) row * out_ch + 32);
+        out_o = ESP_NN_TEST_ALLOC((size_t) batch_ok * out_ch + 32);
+        mult = ESP_NN_TEST_ALLOC((size_t) out_ch * sizeof(int32_t));
+        shift = ESP_NN_TEST_ALLOC((size_t) out_ch * sizeof(int32_t));
+        if (!in_o || !flt_o || !out_o || !mult || !shift) {
+            TEST_SKIP("[batches_above_u16] alloc failed\n");
+        } else {
+            int8_t *input = (int8_t *) (((uintptr_t) in_o + 15) & ~(uintptr_t) 15);
+            int8_t *filter = (int8_t *) (((uintptr_t) flt_o + 15) & ~(uintptr_t) 15);
+            int8_t *out = (int8_t *) (((uintptr_t) out_o + 15) & ~(uintptr_t) 15);
+            data_dims_t in_dims = { .width = 1, .height = batch_ok, .channels = row };
+            data_dims_t filt_dims = { .width = 1, .height = 1, .channels = row };
+            data_dims_t out_dims = { .width = 1, .height = batch_ok, .channels = out_ch };
+            conv_params_t conv_params = {
+                .in_offset = 128, .out_offset = 5,
+                .stride = { .width = 1, .height = 1 },
+                .padding = { .width = 0, .height = 0 },
+                .dilation = { .width = 1, .height = 1 },
+                .activation = { .min = -128, .max = 127 },
+            };
+            int scratch_bytes;
+            void *scratch = NULL;
+            int took_hi;
+
+            memset(input, 0, (size_t) batch_ok * row);
+            memset(filter, 0, (size_t) row * out_ch);
+            for (int i = 0; i < out_ch; i++) {
+                mult[i] = INT32_MAX / row;
+                shift[i] = -8;
+            }
+            scratch_bytes = esp_nn_get_conv_scratch_size(&in_dims, &filt_dims,
+                                                         &out_dims, &conv_params);
+            if (scratch_bytes < 0) {
+                scratch_bytes = 0;
+            }
+            if (scratch_bytes > 0) {
+                scratch_raw = ESP_NN_TEST_ALLOC((size_t) scratch_bytes + 32);
+            }
+            if (scratch_bytes > 0 && !scratch_raw) {
+                TEST_SKIP("[batches_above_u16] scratch alloc failed\n");
+            } else {
+                if (scratch_raw) {
+                    scratch = (void *) (((uintptr_t) scratch_raw + 15) & ~(uintptr_t) 15);
+                }
+                took_hi = FC_1X1_VIA_CONV(
+                        input, 128, row, filter, 0, NULL, out, out_ch, 5,
+                        shift, mult, -128, 127, batches_hi,
+                        scratch, (size_t) scratch_bytes);
+                if (took_hi != 0) {
+                    TEST_FAIL("[batches_above_u16] entered the 1x1 path\n");
+                } else {
+                    TEST_PASS("[batches_above_u16] stayed on fully connected\n");
+                }
+#if defined(CONFIG_NN_OPTIMIZED) && \
+                (defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32P4) || \
+                 defined(CONFIG_IDF_TARGET_ESP32S31))
+                {
+                    int took_ok = esp_nn_fc_per_ch_s8_batch_via_conv(
+                            input, 128, row, filter, 0, NULL, out, out_ch, 5,
+                            shift, mult, -128, 127, batch_ok,
+                            scratch, (size_t) scratch_bytes);
+                    if (took_ok != 1) {
+                        TEST_FAIL("[batches_u16_ok] did not enter the 1x1 path\n");
+                    } else {
+                        TEST_PASS("[batches_u16_ok] entered the 1x1 path\n");
+                    }
+                }
+#endif
+            }
+        }
+        esp_nn_set_conv_scratch_buf(NULL);
+        free(in_o);
+        free(flt_o);
+        free(out_o);
+        free(mult);
+        free(shift);
+        free(scratch_raw);
+    }
+
+#if defined(CONFIG_NN_OPTIMIZED) && defined(CONFIG_IDF_TARGET_ESP32S3)
+    /* S3: an output that is not 8-byte aligned stays on fully connected.
+     * With a preferred conv buffer registered, the 1x1 path stages its
+     * panels there and still matches the per-row reference. */
+    {
+        const int batch = 16;
+        const int row = 128;
+        const int out_ch = 256;
+        const size_t pref_size = 24 * row + 16 * 1024 + 64;
+        int8_t *in_o = ESP_NN_TEST_ALLOC((size_t) batch * row + 32);
+        int8_t *flt_o = ESP_NN_TEST_ALLOC((size_t) row * out_ch + 32);
+        int8_t *out_o = ESP_NN_TEST_ALLOC((size_t) batch * out_ch + 32);
+        int8_t *ref = ESP_NN_TEST_ALLOC((size_t) batch * out_ch);
+        int32_t *mult = ESP_NN_TEST_ALLOC((size_t) out_ch * sizeof(int32_t));
+        int32_t *shift = ESP_NN_TEST_ALLOC((size_t) out_ch * sizeof(int32_t));
+        int32_t *bias = ESP_NN_TEST_ALLOC((size_t) out_ch * sizeof(int32_t));
+        void *pref_raw = ESP_NN_TEST_ALLOC(pref_size + 32);
+        int scratch_bytes = esp_nn_get_fc_batch_scratch_size(batch, row, out_ch);
+        void *scratch_raw = scratch_bytes > 0 ?
+                ESP_NN_TEST_ALLOC((size_t) scratch_bytes + 32) : NULL;
+        if (!in_o || !flt_o || !out_o || !ref || !mult || !shift || !bias ||
+                !pref_raw || !scratch_raw) {
+            TEST_SKIP("[s3_out_align_preferred] alloc failed\n");
+        } else {
+            int8_t *input = (int8_t *) (((uintptr_t) in_o + 15) & ~(uintptr_t) 15);
+            int8_t *filter = (int8_t *) (((uintptr_t) flt_o + 15) & ~(uintptr_t) 15);
+            int8_t *out = (int8_t *) (((uintptr_t) out_o + 15) & ~(uintptr_t) 15);
+            void *scratch = (void *) (((uintptr_t) scratch_raw + 15) & ~(uintptr_t) 15);
+            void *pref = (void *) (((uintptr_t) pref_raw + 15) & ~(uintptr_t) 15);
+            for (int i = 0; i < batch * row; i++) {
+                input[i] = (int8_t) (rand() & 0xff);
+            }
+            for (int i = 0; i < row * out_ch; i++) {
+                filter[i] = (int8_t) (rand() & 0xff);
+            }
+            for (int i = 0; i < out_ch; i++) {
+                mult[i] = 0x40000000 + (rand() & 0xfffff);
+                shift[i] = -8;
+                bias[i] = (rand() & 0x3ff) - 512;
+            }
+            for (int b = 0; b < batch; b++) {
+                esp_nn_fully_connected_per_ch_s8_ansi(input + b * row, 3, row,
+                        filter, 0, bias, ref + b * out_ch, out_ch, -2,
+                        shift, mult, -128, 127);
+            }
+
+            int took = esp_nn_fc_per_ch_s8_batch_via_conv(input, 3, row,
+                    filter, 0, bias, out + 4, out_ch, -2, shift, mult,
+                    -128, 127, batch, scratch, (size_t) scratch_bytes);
+            if (took != 0) {
+                TEST_FAIL("[s3_out_misaligned] entered the 1x1 path\n");
+            } else {
+                TEST_PASS("[s3_out_misaligned] stayed on fully connected\n");
+            }
+
+            memset(pref, 0x5a, pref_size);
+            esp_nn_set_conv_preferred_scratch_buf_esp32s3(pref, pref_size);
+            took = esp_nn_fc_per_ch_s8_batch_via_conv(input, 3, row, filter, 0,
+                    bias, out, out_ch, -2, shift, mult, -128, 127, batch,
+                    scratch, (size_t) scratch_bytes);
+            esp_nn_set_conv_preferred_scratch_buf_esp32s3(NULL, 0);
+            int mismatch = 0;
+            for (int i = 0; i < batch * out_ch; i++) {
+                mismatch += out[i] != ref[i];
+            }
+            bool pref_used = false;
+            for (size_t i = 0; i < pref_size && !pref_used; i++) {
+                pref_used = ((uint8_t *) pref)[i] != 0x5a;
+            }
+            if (took != 1 || mismatch != 0 || !pref_used) {
+                TEST_FAIL("[s3_fc_preferred] took=%d mismatch=%d pref_used=%d\n",
+                          took, mismatch, pref_used);
+            } else {
+                TEST_PASS("[s3_fc_preferred] passed\n");
+            }
+        }
+        free(in_o);
+        free(flt_o);
+        free(out_o);
+        free(ref);
+        free(mult);
+        free(shift);
+        free(bias);
+        free(pref_raw);
+        free(scratch_raw);
+    }
+#endif
+
+    /* The getter must match the 1x1 conv scratch size. Offsets are not part
+     * of that size. ANSI and the generic targets report 0. */
+    {
+        const int32_t batches = 16;
+        const uint16_t row = 64;
+        const uint16_t out_ch = 64;
+        data_dims_t in_dims = { .width = 1, .height = batches, .channels = row };
+        data_dims_t filt_dims = { .width = 1, .height = 1, .channels = row };
+        data_dims_t out_dims = { .width = 1, .height = batches, .channels = out_ch };
+        conv_params_t conv_params = {
+            .in_offset = 0, .out_offset = 0,
+            .stride = { .width = 1, .height = 1 },
+            .padding = { .width = 0, .height = 0 },
+            .dilation = { .width = 1, .height = 1 },
+            .activation = { .min = -128, .max = 127 },
+        };
+        const int got = esp_nn_get_fc_batch_scratch_size(batches, row, out_ch);
+        const int ref = esp_nn_get_conv_scratch_size(&in_dims, &filt_dims,
+                                                     &out_dims, &conv_params);
+        conv_params.in_offset = 128;
+        conv_params.out_offset = 5;
+        const int ref_off = esp_nn_get_conv_scratch_size(&in_dims, &filt_dims,
+                                                         &out_dims, &conv_params);
+        in_dims.height = 3;
+        in_dims.channels = 9;
+        filt_dims.channels = 9;
+        out_dims.height = 3;
+        out_dims.channels = 8;
+        conv_params.in_offset = 0;
+        conv_params.out_offset = 0;
+        const int odd = esp_nn_get_fc_batch_scratch_size(3, 9, 8);
+        const int odd_ref = esp_nn_get_conv_scratch_size(&in_dims, &filt_dims,
+                                                         &out_dims, &conv_params);
+        const int hi = esp_nn_get_fc_batch_scratch_size((int32_t) UINT16_MAX + 1,
+                                                        row, out_ch);
+        const int zero_batch = esp_nn_get_fc_batch_scratch_size(0, row, out_ch);
+        const int neg_batch = esp_nn_get_fc_batch_scratch_size(-1, row, out_ch);
+        const int zero_row = esp_nn_get_fc_batch_scratch_size(batches, 0, out_ch);
+        if (ESP_NN_HAS_FC_S8_BATCH_SCRATCH != 1 || got != ref || got != ref_off ||
+                odd != odd_ref || hi != 0 || zero_batch != 0 ||
+                neg_batch != 0 || zero_row != 0) {
+            TEST_FAIL("[fc_scratch_size] got=%d ref=%d odd=%d hi=%d\n",
+                      got, ref, odd, hi);
+#if defined(CONFIG_NN_OPTIMIZED) && \
+        (defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32P4) || \
+         defined(CONFIG_IDF_TARGET_ESP32S31))
+        } else if (got <= 0 || odd <= 0) {
+            TEST_FAIL("[fc_scratch_size] expected a workspace, got=%d odd=%d\n",
+                      got, odd);
+#endif
+        } else {
+            TEST_PASS("[fc_scratch_size] got=%d odd=%d\n", got, odd);
+        }
     }
 }

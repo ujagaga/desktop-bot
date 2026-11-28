@@ -2,7 +2,7 @@
 
 /* Bump for every release; OTA installs a GitHub build only if this is higher.
  * Keep it a plain decimal integer: the robot parses this line from GitHub. */
-#define FIRMWARE_VERSION 1
+#define FIRMWARE_VERSION 2
 #define OTA_GITHUB_REPOSITORY "ujagaga/desktop-bot"
 #define OTA_GITHUB_BRANCH "main"
 #define OTA_FIRMWARE_DIRECTORY "MaxiBot/ESP32P4"
@@ -57,8 +57,9 @@
 #define IMU_I2C_ADDR     0x68
 /* Weight of the gyro in the X/Y complementary filter (rest: accelerometer). */
 #define IMU_GYRO_WEIGHT  0.98f
-/* TOF400C (VL53L1X) on the same bus. */
+/* VL53L5CX on the same bus; LPn high enables its I2C. */
 #define TOF_I2C_ADDR     0x29
+#define TOF_LPN_PIN      48
 
 /* Camera IR LEDs: P-channel MOSFET gate, LEDs allowed on with the pin low. */
 #define IR_CAM_LED_PIN   47

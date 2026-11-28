@@ -5,7 +5,10 @@
  */
 
 #include <stdint.h>
+#include <stddef.h>
 #include <common_functions.h>
+#include <esp_nn_ansi_headers.h>
+#include "esp_nn_fc_internal.h"
 #include "../common/esp_nn_filter_sum_riscv_pie.h"
 
 /**
@@ -47,7 +50,8 @@ int32_t fc_dot_s8_pie(const int8_t *input, const int8_t *filter, int32_t row_len
             "esp.vld.128.ip  q3, x31, 16            \n\t"
 
             "beqz   %[c32], 2f                      \n\t"
-            /* Zero-overhead hardware loop; end label sits ON the last insn */
+            /* for (k = 0; k < c32; k++) xacc += dot(in + 32 * k, flt + 32 * k, 32); */
+            ESP_NN_HWLOOP_BEGIN
             "esp.lp.setup 0, %[c32], 1f             \n\t"
             /* MAC pair 1 + load next input[0:16] */
             "esp.vmulas.s8.xacc.ld.ip q0, x30, 16, q0, q1 \n\t"
@@ -55,9 +59,9 @@ int32_t fc_dot_s8_pie(const int8_t *input, const int8_t *filter, int32_t row_len
             "esp.vld.128.ip  q1, x31, 16            \n\t"
             /* MAC pair 2 + load next input[16:32] */
             "esp.vmulas.s8.xacc.ld.ip q2, x30, 16, q2, q3 \n\t"
-            "1:                                     \n\t"
             /* Load next filter[16:32] */
-            "esp.vld.128.ip  q3, x31, 16            \n\t"
+            ESP_NN_HWLOOP_LAST("esp.vld.128.ip  q3, x31, 16", 1)
+            ESP_NN_HWLOOP_END
 
             "2:                                     \n\t"
             /* Drain pipeline: final two MACs */
@@ -238,3 +242,39 @@ void esp_nn_fully_connected_per_ch_s8_riscv_pie(const int8_t *input_data,
         out_data[out_c] = (int8_t) result;
     }
 }
+
+#if ESP_NN_FC_BATCH_VIA_CONV
+/* Weight zero-point 0 on a shape the per-chip gate accepts runs as the 1x1
+ * convolution in scratch. Anything else loops the per-row reference, as
+ * esp_nn_fully_connected_per_ch_s8_batch does on this target. */
+void esp_nn_fully_connected_per_ch_s8_batch_scratch_riscv_pie(const int8_t *input_data,
+                                    const int32_t input_offset,
+                                    const uint16_t row_len,
+                                    const int8_t *filter_data,
+                                    const int32_t filter_offset,
+                                    const int32_t *bias,
+                                    int8_t *out_data,
+                                    const uint16_t out_channels,
+                                    const int32_t out_offset,
+                                    const int32_t *out_shift,
+                                    const int32_t *out_mult,
+                                    const int32_t activation_min,
+                                    const int32_t activation_max,
+                                    const int32_t batches,
+                                    void *scratch,
+                                    size_t scratch_size)
+{
+    if (esp_nn_fc_per_ch_s8_batch_via_conv(input_data, input_offset, row_len,
+                                           filter_data, filter_offset, bias,
+                                           out_data, out_channels, out_offset,
+                                           out_shift, out_mult, activation_min,
+                                           activation_max, batches,
+                                           scratch, scratch_size)) {
+        return;
+    }
+    esp_nn_fully_connected_per_ch_s8_batch_ansi(input_data, input_offset, row_len,
+            filter_data, filter_offset, bias, out_data, out_channels,
+            out_offset, out_shift, out_mult, activation_min, activation_max,
+            batches);
+}
+#endif /* ESP_NN_FC_BATCH_VIA_CONV */

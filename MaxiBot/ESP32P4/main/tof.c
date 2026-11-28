@@ -1,140 +1,129 @@
 /*
- * TOF400C (VL53L1X) on the MPU6050 I2C bus, polled. Init sequence and
- * registers from ST's VL53L1X ULD API (default configuration 0x2D-0x87).
- *   tof [n]   n readings (default 1): distance mm and range status
+ * VL53L5CX 8x8 zone ToF on the MPU6050 I2C bus, using ST's ULD
+ * (rjrp44/vl53l5cx component). The sensor firmware (~84 KB) is uploaded
+ * over I2C on first use.
+ *   tof        centre distance in mm (mean of the four centre zones)
+ *   tof grid   8x8 distances in mm, '-' for zones without a valid target
  */
-#include <stdlib.h>
+#include <string.h>
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_console.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "vl53l5cx_api.h"
 #include "config.h"
 #include "cmd.h"
 #include "tof.h"
 
-#define REG_GPIO_HV_MUX_CTRL   0x0030
-#define REG_GPIO_TIO_HV_STATUS 0x0031
-#define REG_INTERRUPT_CLEAR    0x0086
-#define REG_MODE_START         0x0087
-#define REG_RANGE_STATUS       0x0089
-#define REG_RANGE_MM           0x0096
-#define REG_BOOT_STATE         0x00E5
-#define REG_MODEL_ID           0x010F
-
-static const uint8_t DEFAULT_CONFIG[] = {
-    0x00, 0x01, 0x01, 0x01, 0x02, 0x00, 0x02, 0x08, 0x00, 0x08, 0x10, 0x01, 0x01, 0x00, 0x00, 0x00,
-    0x00, 0xff, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x0b, 0x00, 0x00, 0x02, 0x0a, 0x21,
-    0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x38, 0xff, 0x01, 0x00, 0x08, 0x00,
-    0x00, 0x01, 0xdb, 0x0f, 0x01, 0xf1, 0x0d, 0x01, 0x68, 0x00, 0x80, 0x08, 0xb8, 0x00, 0x00, 0x00,
-    0x00, 0x0f, 0x89, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x0d, 0x0e, 0x0e, 0x00,
-    0x00, 0x02, 0xc7, 0xff, 0x9B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
-};
-
-static i2c_master_dev_handle_t s_dev;
+static VL53L5CX_Configuration s_dev;
+static VL53L5CX_ResultsData s_res;
 static bool s_ready;
 
-static esp_err_t wr(uint16_t reg, uint8_t val)
+/* Target status 5 = valid, 9 = valid with a large pulse (ST UM2884). */
+static bool zone_valid(int z)
 {
-    uint8_t buf[3] = { reg >> 8, reg & 0xff, val };
-    esp_err_t err = i2c_master_transmit(s_dev, buf, sizeof(buf), 50);
-    if (err != ESP_OK) {
-        cmd_printf("write 0x%04x failed\n", reg);
-    }
-    return err;
+    return s_res.nb_target_detected[z] > 0 &&
+           (s_res.target_status[z] == 5 || s_res.target_status[z] == 9);
 }
 
-static esp_err_t rd(uint16_t reg, uint8_t *out, size_t len)
+static uint8_t sensor_init(void)
 {
-    uint8_t addr[2] = { reg >> 8, reg & 0xff };
-    esp_err_t err = i2c_master_transmit_receive(s_dev, addr, sizeof(addr), out, len, 50);
-    if (err != ESP_OK) {
-        cmd_printf("read 0x%04x failed\n", reg);
-    }
-    return err;
-}
-
-/* Waits up to timeout_ms for a measurement. */
-static esp_err_t wait_ready(int timeout_ms)
-{
-    uint8_t mux, status;
-    esp_err_t err = rd(REG_GPIO_HV_MUX_CTRL, &mux, 1);
-    uint8_t ready_level = !(mux & 0x10);
-    /* The sensor may NACK while it is busy; keep polling until timeout. */
-    for (int t = 0; err == ESP_OK && t < timeout_ms; t += 2) {
-        if (rd(REG_GPIO_TIO_HV_STATUS, &status, 1) == ESP_OK && (status & 1) == ready_level) {
-            return ESP_OK;
-        }
-        vTaskDelay(pdMS_TO_TICKS(2));
-    }
-    return err == ESP_OK ? ESP_ERR_TIMEOUT : err;
-}
-
-static esp_err_t sensor_init(void)
-{
-    i2c_master_bus_handle_t bus;
-    esp_err_t err = i2c_master_get_bus_handle(IMU_I2C_PORT, &bus);
-    if (err != ESP_OK) {
-        return err;
-    }
-    if (s_dev == NULL) {
+    if (s_dev.platform.handle == NULL) {
+        i2c_master_bus_handle_t bus;
+        ESP_ERROR_CHECK(i2c_master_get_bus_handle(IMU_I2C_PORT, &bus));
         const i2c_device_config_t dev_cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = TOF_I2C_ADDR,
-            .scl_speed_hz = 100000,
+            .scl_speed_hz = 400000,
         };
-        ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &dev_cfg, &s_dev));
+        ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &dev_cfg, &s_dev.platform.handle));
+        /* LPn high enables the sensor's I2C interface. */
+        gpio_set_direction(TOF_LPN_PIN, GPIO_MODE_OUTPUT);
+        gpio_set_level(TOF_LPN_PIN, 1);
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-    uint8_t id[2], boot = 0;
-    err = rd(REG_MODEL_ID, id, 2);
-    if (err != ESP_OK) {
-        return err;
+    uint8_t alive = 0;
+    uint8_t st = vl53l5cx_is_alive(&s_dev, &alive);
+    if (st != VL53L5CX_STATUS_OK || !alive) {
+        cmd_printf("VL53L5CX not found (status %u)\n", st);
+        return st ? st : 1;
     }
-    cmd_printf("VL53L1X model id 0x%02x%02x (expect 0xeacc)\n", id[0], id[1]);
-    for (int t = 0; t < 100 && boot == 0 && err == ESP_OK; t++) {
-        err = rd(REG_BOOT_STATE, &boot, 1);
-        vTaskDelay(pdMS_TO_TICKS(2));
+    cmd_printf("VL53L5CX found, uploading firmware...\n");
+    st = vl53l5cx_init(&s_dev);
+    if (st == VL53L5CX_STATUS_OK) st = vl53l5cx_set_resolution(&s_dev, VL53L5CX_RESOLUTION_8X8);
+    if (st == VL53L5CX_STATUS_OK) st = vl53l5cx_set_ranging_frequency_hz(&s_dev, 10);
+    if (st == VL53L5CX_STATUS_OK) st = vl53l5cx_start_ranging(&s_dev);
+    return st;
+}
+
+/* Waits up to 1 s for a new frame and reads it into s_res. */
+static uint8_t read_frame(void)
+{
+    uint8_t ready = 0, st = VL53L5CX_STATUS_OK;
+    for (int t = 0; t < 200 && st == VL53L5CX_STATUS_OK && !ready; t++) {
+        st = vl53l5cx_check_data_ready(&s_dev, &ready);
+        if (!ready) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
     }
-    for (int i = 0; i < sizeof(DEFAULT_CONFIG) && err == ESP_OK; i++) {
-        err = wr(0x2D + i, DEFAULT_CONFIG[i]);
+    if (st == VL53L5CX_STATUS_OK && !ready) {
+        return 1;
     }
-    /* One throwaway measurement, then VHV settings as in VL53L1X_SensorInit. */
-    if (err == ESP_OK) err = wr(REG_INTERRUPT_CLEAR, 0x01);
-    if (err == ESP_OK) err = wr(REG_MODE_START, 0x40);
-    if (err == ESP_OK) err = wait_ready(300);
-    if (err == ESP_OK) err = wr(REG_INTERRUPT_CLEAR, 0x01);
-    if (err == ESP_OK) err = wr(REG_MODE_START, 0x00);
-    if (err == ESP_OK) err = wr(0x0008, 0x09);
-    if (err == ESP_OK) err = wr(0x000B, 0x00);
-    /* Continuous ranging with the default 100 ms timing budget. */
-    if (err == ESP_OK) err = wr(REG_INTERRUPT_CLEAR, 0x01);
-    if (err == ESP_OK) err = wr(REG_MODE_START, 0x40);
-    return err;
+    if (st == VL53L5CX_STATUS_OK) {
+        st = vl53l5cx_get_ranging_data(&s_dev, &s_res);
+    }
+    return st;
 }
 
 static int cmd_tof(int argc, char **argv)
 {
-    int count = argc > 1 ? atoi(argv[1]) : 1;
-    esp_err_t err = ESP_OK;
-    if (!s_ready) {
-        err = sensor_init();
-        s_ready = err == ESP_OK;
+    bool grid = argc > 1 && strcmp(argv[1], "grid") == 0;
+    if (argc > 1 && !grid) {
+        cmd_printf("usage: tof [grid]\n");
+        return 1;
     }
-    for (int i = 0; i < count && err == ESP_OK; i++) {
-        uint8_t status, mm[2];
-        err = wait_ready(500);
-        if (err == ESP_OK) err = rd(REG_RANGE_STATUS, &status, 1);
-        if (err == ESP_OK) err = rd(REG_RANGE_MM, mm, 2);
-        if (err == ESP_OK) err = wr(REG_INTERRUPT_CLEAR, 0x01);
-        if (err == ESP_OK) {
-            /* Raw status 9 = valid range (ULD maps it to 0). */
-            cmd_printf("%u mm (status %u%s)\n", (mm[0] << 8) | mm[1], status & 0x1f,
-                       (status & 0x1f) == 9 ? " ok" : "");
+    uint8_t st = VL53L5CX_STATUS_OK;
+    if (!s_ready) {
+        st = sensor_init();
+        s_ready = st == VL53L5CX_STATUS_OK;
+    }
+    if (st == VL53L5CX_STATUS_OK) {
+        st = read_frame();
+    }
+    if (st != VL53L5CX_STATUS_OK) {
+        s_ready = false;
+        cmd_printf("ERR tof status %u\n", st);
+        return 1;
+    }
+
+    if (grid) {
+        for (int row = 0; row < 8; row++) {
+            for (int col = 0; col < 8; col++) {
+                int z = row * 8 + col;
+                if (zone_valid(z)) {
+                    cmd_printf("%5d", s_res.distance_mm[z]);
+                } else {
+                    cmd_printf("    -");
+                }
+            }
+            cmd_printf("\n");
+        }
+        return 0;
+    }
+
+    static const int centre[] = { 27, 28, 35, 36 };
+    int sum = 0, n = 0;
+    for (int i = 0; i < 4; i++) {
+        if (zone_valid(centre[i])) {
+            sum += s_res.distance_mm[centre[i]];
+            n++;
         }
     }
-    if (err != ESP_OK) {
-        s_ready = false;
-        cmd_printf("ERR tof %s\n", esp_err_to_name(err));
-        return 1;
+    if (n == 0) {
+        cmd_printf("no target\n");
+    } else {
+        cmd_printf("%d mm\n", sum / n);
     }
     return 0;
 }
@@ -143,7 +132,7 @@ void tof_register_command(void)
 {
     const esp_console_cmd_t cmd = {
         .command = "tof",
-        .help = "tof [n]   n VL53L1X readings in mm",
+        .help = "tof [grid]   centre distance or 8x8 VL53L5CX distances in mm",
         .func = cmd_tof,
     };
     cmd_register(&cmd);
