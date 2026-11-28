@@ -2,7 +2,7 @@
 
 /* Bump for every release; OTA installs a GitHub build only if this is higher.
  * Keep it a plain decimal integer: the robot parses this line from GitHub. */
-#define FIRMWARE_VERSION 3
+#define FIRMWARE_VERSION 4
 #define OTA_GITHUB_REPOSITORY "ujagaga/desktop-bot"
 #define OTA_GITHUB_BRANCH "main"
 #define OTA_FIRMWARE_DIRECTORY "MaxiBot/ESP32P4"
@@ -49,6 +49,11 @@
 /* Panel RAM is 240x320; the visible 76x284 window is centered in it. */
 #define LCD_X_GAP        18
 #define LCD_Y_GAP        82
+/* Blank margin in pixels where the casing covers the visible area. */
+#define LCD_PAD_LEFT     4
+#define LCD_PAD_TOP      4
+#define LCD_PAD_RIGHT    0
+#define LCD_PAD_BOTTOM   0
 
 /* MPU6050 (GY-521) on its own I2C port; port 0 is the camera's SCCB. */
 #define IMU_I2C_PORT     1
