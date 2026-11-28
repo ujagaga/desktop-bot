@@ -2,7 +2,7 @@
 
 /* Bump for every release; OTA installs a GitHub build only if this is higher.
  * Keep it a plain decimal integer: the robot parses this line from GitHub. */
-#define FIRMWARE_VERSION 2
+#define FIRMWARE_VERSION 3
 #define OTA_GITHUB_REPOSITORY "ujagaga/desktop-bot"
 #define OTA_GITHUB_BRANCH "main"
 #define OTA_FIRMWARE_DIRECTORY "MaxiBot/ESP32P4"
@@ -73,6 +73,8 @@
 #define HEAD_CENTER_DEG  90
 /* The head moves toward the target at this speed instead of jumping. */
 #define HEAD_SPEED_DPS   120
+/* Acceleration and braking, so the servos do not jerk (current peaks). */
+#define HEAD_ACCEL_DPS2  240
 
 /* Audio: I2S0 master, full duplex, 16 kHz, 32-bit stereo slots.
  * INMP441 mics (L/R pin picks the slot) and the MAX98357A share BCLK/WS. */

@@ -1,7 +1,9 @@
 /*
- * Head pan and tilt servos on LEDC PWM. A task moves each servo toward its
- * target by at most HEAD_SPEED_DPS, every 20 ms (one servo period).
+ * Head pan and tilt servos on LEDC PWM. Every 20 ms (one servo period) a task
+ * moves each servo toward its target, accelerating and braking at
+ * HEAD_ACCEL_DPS2 up to HEAD_SPEED_DPS.
  */
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "driver/ledc.h"
@@ -32,21 +34,28 @@ static void set_angle(int servo, float deg)
 
 static void head_task(void *arg)
 {
-    const float max_step = HEAD_SPEED_DPS * PERIOD_MS / 1000.0f;
+    const float dt = PERIOD_MS / 1000.0f;
+    const float dv = HEAD_ACCEL_DPS2 * dt;
+    float speed[2] = { 0, 0 };
     TickType_t wake = xTaskGetTickCount();
     while (true) {
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(PERIOD_MS));
         for (int i = 0; i < 2; i++) {
             float diff = s_target[i] - s_current[i];
-            if (diff == 0) {
+            if (diff == 0 && speed[i] == 0) {
                 continue;
             }
-            if (diff > max_step) {
-                diff = max_step;
-            } else if (diff < -max_step) {
-                diff = -max_step;
+            /* Trapezoidal profile: fastest speed that can still stop at the
+             * target, capped at HEAD_SPEED_DPS, changed by at most dv. */
+            float want = fminf(HEAD_SPEED_DPS, sqrtf(2 * HEAD_ACCEL_DPS2 * fabsf(diff)));
+            want = diff < 0 ? -want : want;
+            speed[i] += fmaxf(-dv, fminf(dv, want - speed[i]));
+            s_current[i] += speed[i] * dt;
+            /* Passed the target: stop on it. */
+            if ((s_target[i] - s_current[i]) * diff <= 0) {
+                s_current[i] = s_target[i];
+                speed[i] = 0;
             }
-            s_current[i] += diff;
             set_angle(i, s_current[i]);
         }
     }
