@@ -35,7 +35,8 @@ static uint8_t sensor_init(void)
         const i2c_device_config_t dev_cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = TOF_I2C_ADDR,
-            .scl_speed_hz = 400000,
+            /* 100 kHz test: does the firmware upload pass with weak pull-ups? */
+            .scl_speed_hz = 100000,
         };
         ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &dev_cfg, &s_dev.platform.handle));
         /* LPn high enables the sensor's I2C interface. */

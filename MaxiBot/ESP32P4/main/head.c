@@ -90,8 +90,9 @@ static int cmd_head(int argc, char **argv)
         char *end_pan, *end_tilt;
         float pan = strtof(argv[1], &end_pan);
         float tilt = strtof(argv[2], &end_tilt);
-        if (*end_pan || *end_tilt || pan < 0 || pan > 180 || tilt < 0 || tilt > 180) {
-            cmd_printf("ERR head <pan 0-180> <tilt 0-180>\n");
+        if (*end_pan || *end_tilt || pan < 0 || pan > 180 ||
+            tilt < HEAD_TILT_MIN_DEG || tilt > HEAD_TILT_MAX_DEG) {
+            cmd_printf("ERR head <pan 0-180> <tilt %d-%d>\n", HEAD_TILT_MIN_DEG, HEAD_TILT_MAX_DEG);
             return 1;
         }
         s_target[PAN] = pan;
@@ -112,7 +113,7 @@ void head_register_command(void)
 {
     const esp_console_cmd_t cmd = {
         .command = "head",
-        .help = "head | head <pan> <tilt> | head center   (degrees 0-180)",
+        .help = "head | head <pan> <tilt> | head center   (pan 0-180, tilt limited by casing)",
         .func = cmd_head,
     };
     cmd_register(&cmd);

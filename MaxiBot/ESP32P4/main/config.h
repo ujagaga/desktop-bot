@@ -2,7 +2,7 @@
 
 /* Bump for every release; OTA installs a GitHub build only if this is higher.
  * Keep it a plain decimal integer: the robot parses this line from GitHub. */
-#define FIRMWARE_VERSION 4
+#define FIRMWARE_VERSION 5
 #define OTA_GITHUB_REPOSITORY "ujagaga/desktop-bot"
 #define OTA_GITHUB_BRANCH "main"
 #define OTA_FIRMWARE_DIRECTORY "MaxiBot/ESP32P4"
@@ -76,6 +76,9 @@
 #define HEAD_MIN_US      500
 #define HEAD_MAX_US      2500
 #define HEAD_CENTER_DEG  90
+/* Tilt range the casing allows; beyond it the servo stalls (5V drops). */
+#define HEAD_TILT_MIN_DEG 20
+#define HEAD_TILT_MAX_DEG 110
 /* The head moves toward the target at this speed instead of jumping. */
 #define HEAD_SPEED_DPS   120
 /* Acceleration and braking, so the servos do not jerk (current peaks). */
