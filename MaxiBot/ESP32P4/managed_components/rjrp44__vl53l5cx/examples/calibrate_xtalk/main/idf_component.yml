@@ -1,0 +1,5 @@
+dependencies:
+  rjrp44/vl53l5cx:
+    version: ~4.0.0
+description: VL53L5CX calibrate xtalk example
+version: 1.0.0

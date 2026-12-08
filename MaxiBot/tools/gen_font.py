@@ -8,8 +8,8 @@ import os
 from PIL import Image, ImageDraw, ImageFont
 
 TTF = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
-SIZE = 16
-W, H = 10, 19
+SIZE = 14
+W, H = 9, 17
 OUT = os.path.join(os.path.dirname(__file__), "../ESP32P4/main/font.h")
 
 font = ImageFont.truetype(TTF, SIZE)

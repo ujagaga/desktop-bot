@@ -78,7 +78,7 @@ void lcd_init(void)
     ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
     ESP_ERROR_CHECK(esp_lcd_panel_invert_color(s_panel, false));
     ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(s_panel, true));
-    ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, false, true));
+    ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, true, false));
     ESP_ERROR_CHECK(esp_lcd_panel_set_gap(s_panel, LCD_X_GAP, LCD_Y_GAP));
 
     s_frame = heap_caps_malloc(LCD_W * LCD_H * sizeof(uint16_t), MALLOC_CAP_DMA);
@@ -88,9 +88,11 @@ void lcd_init(void)
     gpio_set_level(LCD_BL_PIN, LCD_BL_ON);
 }
 
+_Static_assert(4 * FONT_H <= LCD_H - LCD_PAD_TOP - LCD_PAD_BOTTOM, "4 text lines must fit");
+
 static void draw_line(int row, const char *text, uint16_t color)
 {
-    int max_chars = LCD_W / FONT_W;
+    int max_chars = (LCD_W - LCD_PAD_LEFT - LCD_PAD_RIGHT) / FONT_W;
     for (int i = 0; text[i] != 0 && i < max_chars; i++) {
         unsigned char c = text[i];
         if (c < 32 || c > 126) {
@@ -98,7 +100,7 @@ static void draw_line(int row, const char *text, uint16_t color)
         }
         const uint16_t *glyph = FONT[c - 32];
         for (int y = 0; y < FONT_H; y++) {
-            uint16_t *px = s_frame + (row * FONT_H + y) * LCD_W + i * FONT_W;
+            uint16_t *px = s_frame + (LCD_PAD_TOP + row * FONT_H + y) * LCD_W + LCD_PAD_LEFT + i * FONT_W;
             for (int x = 0; x < FONT_W; x++) {
                 if (glyph[y] & (1 << (FONT_W - 1 - x))) {
                     px[x] = color;

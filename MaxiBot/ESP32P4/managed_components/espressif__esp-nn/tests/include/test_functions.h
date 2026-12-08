@@ -30,8 +30,10 @@ void esp_nn_max_pool_s8_test();
 void esp_nn_fully_connected_s8_test();
 void esp_nn_fully_connected_per_ch_s8_test();
 void esp_nn_fully_connected_per_ch_s8_batch_test();
+void esp_nn_fully_connected_per_ch_s8_batch_1x1_test();
 void esp_nn_fully_connected_align_s8_test();
-void esp_nn_fully_connected_perf_test();
+void esp_nn_alignment_s8_test();
+void esp_nn_fully_connected_large_s8_test();
 
 void esp_nn_relu6_s8_test();
 
@@ -39,6 +41,7 @@ void esp_nn_softmax_s8_test();
 
 void esp_nn_hard_swish_s8_test();
 void esp_nn_mean_nhwc_s8_test();
+void esp_nn_dual_core_test(void);
 
 /* uint8_t ops tests */
 void esp_nn_add_elementwise_u8_test();

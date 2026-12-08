@@ -5,6 +5,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 #include <common_functions.h>
 
 /**
@@ -52,10 +53,18 @@ void esp_nn_avg_pool_s8_riscv_pie(const int8_t *input,
             int32_t filter_x_start = max(0, -base_x);
             int32_t filter_y_end = min(filter_ht, input_ht - base_y);
             int32_t filter_x_end = min(filter_wd, input_wd - base_x);
+            int8_t *out_ptr = output + (out_y * output_wd + out_x) * channels;
+
+            /* A window that misses the input averages to 0, as in the
+             * reference. Its hardware loop count would be 0 or less, which
+             * esp.lp.setup does not treat as no iterations. */
+            if (filter_x_end <= filter_x_start || filter_y_end <= filter_y_start) {
+                const int32_t empty = min(max(0, activation_min), activation_max);
+                memset(out_ptr, (int8_t) empty, channels);
+                continue;
+            }
             int32_t filter_cnt = (filter_y_end - filter_y_start) * (filter_x_end - filter_x_start);
             int32_t half_cnt = filter_cnt >> 1;
-
-            int8_t *out_ptr = output + (out_y * output_wd + out_x) * channels;
 
             /* Process 16 channels at a time using QACC per-lane accumulation */
             int32_t ch_offset = 0;
@@ -72,12 +81,13 @@ void esp_nn_avg_pool_s8_riscv_pie(const int8_t *input,
 
                     asm volatile (
                         "mv     x30, %[ptr]              \n\t"
-                        /* zero-overhead loop; end label ON last body insn */
+                        /* for (k = 0; k < cnt; k++, p += channels) qacc += p[0..15]; */
+                        ESP_NN_HWLOOP_BEGIN
                         "esp.lp.setup 0, %[cnt], 1f      \n\t"
                         "esp.vld.128.ip  q0, x30, 0      \n\t"
                         "esp.vmulas.s8.qacc q0, q7       \n\t"
-                        "1:                              \n\t"
-                        "add    x30, x30, %[stride]      \n\t"
+                        ESP_NN_HWLOOP_LAST("add    x30, x30, %[stride]", 2)
+                        ESP_NN_HWLOOP_END
                         :
                         : [ptr] "r"(row_ptr), [cnt] "r"(fx_count),
                           [stride] "r"((int32_t)channels)

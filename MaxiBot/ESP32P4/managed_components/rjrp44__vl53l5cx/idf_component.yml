@@ -1,0 +1,10 @@
+dependencies:
+  idf: '>=5.4'
+description: A vl53l5cx library for esp32 using the esp-idf framework.
+license: BSD-3-Clause
+repository: git://github.com/RJRP44/VL53L5CX-Library.git
+repository_info:
+  commit_sha: aab8a7e092756914ff040a8ee958c63dc18bc9bd
+  path: vl53l5cx
+url: https://github.com/RJRP44/VL53L5CX-Library
+version: 4.0.1

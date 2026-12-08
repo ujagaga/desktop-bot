@@ -65,10 +65,9 @@
 
 #include <common_functions.h>
 
-/* 3x3 optimized path — im2col per pixel, iterate OC with input in cache */
-extern int esp_nn_conv_s8_3x3_can_use(int filter_wd, int filter_ht, int in_channels, int out_channels);
-extern int esp_nn_conv_s8_3x3_scratch_size(int in_channels, int out_channels,
-                                           int out_wd, int out_ht);
+#include "esp_nn_conv_dispatch_esp32s3.h"
+
+/* 3x3 optimized path: im2col per pixel, iterate OC with input in cache */
 extern void esp_nn_conv_s8_3x3_opt(const int8_t *input,
     const uint16_t input_wd, const uint16_t input_ht,
     const uint16_t in_channels, const int32_t input_offset,
@@ -93,7 +92,7 @@ extern void esp_nn_conv_s8_ansi(const data_dims_t *input_dims,
                                 const conv_params_t *conv_params,
                                 const quant_data_t *quant_data);
 
-/* 1x1 conv — correct SIMD implementation */
+/* 1x1 conv: correct SIMD implementation */
 extern int esp_nn_conv_s8_1x1_scratch_size(int in_channels);
 extern void esp_nn_conv_s8_1x1(const int8_t *input,
                                 const uint16_t input_wd,
@@ -171,6 +170,34 @@ extern void esp_nn_conv_s8_filter_aligned_input_padded_esp32s3(
                                 void *scratch_buffer);
 
 /*
+ * The asm takes the position count as uint16 width and height. Call it on
+ * one row of at most 65528 positions at a time (a multiple of 8), so a
+ * count above 65535 is not truncated.
+ */
+#define ESP_NN_1X1_MAX_ROW_POSITIONS    (65536 - 8)
+
+static void esp_nn_conv_s8_mult8_1x1_rows(
+        const int8_t *input, int positions,
+        uint16_t in_channels, int32_t input_offset,
+        const int8_t *filter_data, const int32_t *bias,
+        int8_t *out_data, uint16_t out_channels, int32_t out_offset,
+        const int32_t *out_shift, const int32_t *out_mult,
+        int32_t activation_min, int32_t activation_max, void *scratch)
+{
+    while (positions > 0) {
+        const int n = min(positions, ESP_NN_1X1_MAX_ROW_POSITIONS);
+        esp_nn_conv_s8_mult8_1x1_esp32s3(
+                input, n, 1, in_channels, input_offset,
+                filter_data, bias, out_data, n, 1, out_channels,
+                out_offset, out_shift, out_mult, activation_min, activation_max,
+                scratch);
+        input += n * in_channels;
+        out_data += n * out_channels;
+        positions -= n;
+    }
+}
+
+/*
  * The assembly kernel handles spatial positions in groups of eight, but its
  * scalar remainder path walks the complete filter once per leftover position.
  * For large pointwise filters that makes a 15-position tensor read the weights
@@ -178,37 +205,35 @@ extern void esp_nn_conv_s8_filter_aligned_input_padded_esp32s3(
  * to one vector group instead, so the weights are streamed only once.
  */
 static void esp_nn_conv_s8_mult8_1x1_batched_tail(
-        const int8_t *input, uint16_t input_wd, uint16_t input_ht,
+        const int8_t *input, int spatial_size,
         uint16_t in_channels, int32_t input_offset,
         const int8_t *filter_data, const int32_t *bias,
         int8_t *out_data, uint16_t out_channels, int32_t out_offset,
         const int32_t *out_shift, const int32_t *out_mult,
         int32_t activation_min, int32_t activation_max, void *scratch)
 {
-    const int spatial_size = input_wd * input_ht;
     const int tail = spatial_size & 7;
+    /* The asm needs a 16-byte aligned buffer. The getter reserves the margin. */
+    uint8_t *work = (uint8_t *)(((uintptr_t)scratch + 15) & ~(uintptr_t)15);
 
     if (tail < 2) {
-        esp_nn_conv_s8_mult8_1x1_esp32s3(
-                input, input_wd, input_ht, in_channels, input_offset,
-                filter_data, bias, out_data, input_wd, input_ht, out_channels,
+        esp_nn_conv_s8_mult8_1x1_rows(
+                input, spatial_size, in_channels, input_offset,
+                filter_data, bias, out_data, out_channels,
                 out_offset, out_shift, out_mult, activation_min, activation_max,
-                scratch);
+                work);
         return;
     }
 
-    uint8_t *work = (uint8_t *)(((uintptr_t)scratch + 15) & ~(uintptr_t)15);
     int8_t *tail_input = (int8_t *)(work + 16 * in_channels);
     int8_t *tail_output = tail_input + 8 * in_channels;
     const int vector_positions = spatial_size - tail;
 
-    if (vector_positions != 0) {
-        esp_nn_conv_s8_mult8_1x1_esp32s3(
-                input, vector_positions, 1, in_channels, input_offset,
-                filter_data, bias, out_data, vector_positions, 1, out_channels,
-                out_offset, out_shift, out_mult, activation_min, activation_max,
-                work);
-    }
+    esp_nn_conv_s8_mult8_1x1_rows(
+            input, vector_positions, in_channels, input_offset,
+            filter_data, bias, out_data, out_channels,
+            out_offset, out_shift, out_mult, activation_min, activation_max,
+            work);
 
     memcpy(tail_input, input + vector_positions * in_channels,
            tail * in_channels);
@@ -268,7 +293,7 @@ void esp_nn_conv_s8_mult8_1x1_oc_panel(
     if (oc_tile == out_channels && out_stride == out_channels) {
         /* Whole filter fits one panel: plain batched call, no staging. */
         esp_nn_conv_s8_mult8_1x1_batched_tail(
-                input, spatial_size, 1, in_channels, input_offset,
+                input, spatial_size, in_channels, input_offset,
                 filter_data, bias, out_data, out_channels, out_offset,
                 out_shift, out_mult, activation_min, activation_max, work);
         return;
@@ -287,7 +312,7 @@ void esp_nn_conv_s8_mult8_1x1_oc_panel(
         for (int pos0 = 0; pos0 < spatial_size; pos0 += pos_chunk) {
             const int pos_n = min(pos_chunk, spatial_size - pos0);
             esp_nn_conv_s8_mult8_1x1_batched_tail(
-                    input + pos0 * in_channels, pos_n, 1, in_channels,
+                    input + pos0 * in_channels, pos_n, in_channels,
                     input_offset, filter_data + oc_base * in_channels,
                     bias ? bias + oc_base : NULL, staging, oc_n,
                     out_offset, out_shift + oc_base, out_mult + oc_base,
@@ -334,7 +359,7 @@ static void conv_1x1_panel_mt_worker(void *p)
 }
 #endif /* ESP_NN_DUAL_CORE_SUPPORTED */
 
-/* Use shared dot product from common — see esp_nn_dot_s8_esp32s3.S */
+/* Use shared dot product from common. See esp_nn_dot_s8_esp32s3.S */
 
 /**
  * Im2col convolution for small in_ch (filter_wd * in_ch < 16).
@@ -448,7 +473,7 @@ static void esp_nn_conv_s8_im2col_s3(
             int8_t *buf = im2col_buf;
 
             if (is_safe_y && out_x >= safe_x_start && out_x < safe_x_end) {
-                /* FAST PATH: interior pixel — no bounds checking needed.
+                /* FAST PATH: interior pixel, no bounds checking needed.
                  * All filter taps guaranteed to be within valid input. */
                 for (int32_t fy = 0; fy < filter_ht; fy++) {
                     const int8_t *src = input_data + ((base_y + fy) * input_wd + base_x) * in_ch;
@@ -456,7 +481,7 @@ static void esp_nn_conv_s8_im2col_s3(
                     buf += row_bytes;
                 }
             } else {
-                /* SLOW PATH: edge pixel — per-element bounds checking */
+                /* SLOW PATH: edge pixel, per-element bounds checking */
                 for (int32_t fy = 0; fy < filter_ht; fy++) {
                     int32_t in_y = base_y + fy;
                     if (in_y >= 0 && in_y < input_ht) {
@@ -497,115 +522,22 @@ static void esp_nn_conv_s8_im2col_s3(
     }
 }
 
-int esp_nn_get_conv_scratch_size_esp32s3(const data_dims_t *input_dims,
-                                         const data_dims_t *filter_dims,
-                                         const data_dims_t *output_dims,
-                                         const conv_params_t *conv_params)
-{
-    /* Grouped conv runs each group through the standard path with repacked
-     * slices: inner requirement (per-group dims) + input slice + output
-     * staging. */
-    if (filter_dims->channels && filter_dims->channels < input_dims->channels &&
-            input_dims->channels % filter_dims->channels == 0) {
-        const int32_t groups_ = input_dims->channels / filter_dims->channels;
-        if (groups_ > 1 && output_dims->channels % groups_ == 0) {
-            data_dims_t in_g_ = *input_dims;
-            data_dims_t out_g_ = *output_dims;
-            in_g_.channels = filter_dims->channels;
-            out_g_.channels = output_dims->channels / groups_;
-            const int inner_ = esp_nn_get_conv_scratch_size_esp32s3(&in_g_, filter_dims, &out_g_, conv_params);
-            const int32_t in_slice_ = (int32_t)input_dims->width * input_dims->height * filter_dims->channels;
-            const int32_t out_slice_ = (int32_t)output_dims->width * output_dims->height * out_g_.channels;
-            return inner_ + in_slice_ + out_slice_ + 64;
-        }
-    }
-
-    const uint16_t input_wd = input_dims->width;
-    const uint16_t input_ht = input_dims->height;
-    const uint16_t in_ch = input_dims->channels;
-    const uint16_t filter_wd = filter_dims->width;
-    const uint16_t filter_ht = filter_dims->height;
-    const uint16_t out_ch = output_dims->channels;
-    const uint16_t pad_wd = conv_params->padding.width;
-    const uint16_t pad_ht = conv_params->padding.height;
-    const uint16_t stride_wd = conv_params->stride.width;
-    const uint16_t stride_ht = conv_params->stride.height;
-
-    /* Mirrors the runtime dispatch: the 3x3 path takes precedence when it
-     * qualifies, and needs im2col + an aligned zero-padded filter copy +
-     * corrections. */
-    if (esp_nn_conv_s8_3x3_can_use(filter_wd, filter_ht, in_ch, out_ch)) {
-        return esp_nn_conv_s8_3x3_scratch_size(in_ch, out_ch,
-                                               output_dims->width,
-                                               output_dims->height);
-    }
-
-    int new_channels = (in_ch + 7) & ~7;
-
-    int input_scratch = input_wd * input_ht * in_ch;
-    int filter_scratch = filter_wd * filter_ht * in_ch * out_ch;
-
-    int align_buf_size = 64; /* alignment (16) + assembly pre/post access margin (48) */
-    if ((filter_wd == 1 && filter_ht == 1 && pad_wd == 0 && pad_ht == 0) &&
-            (stride_wd == 1 && stride_ht == 1)) {
-        /* Transpose buffer is used by both 1x1 kernels; the filter is not
-         * copied by either, so no filter term. */
-        int transpose_buf_size = 2 * (8 * new_channels);
-        if (input_wd * input_ht < 8) {
-            transpose_buf_size = 0;
-        }
-        /* Neither 1x1 kernel copies or pads the input: the SIMD path
-         * transposes into the buffer above, the fallback reads in place
-         * (any alignment, any channel count). No input term. */
-        int existing_size = transpose_buf_size + align_buf_size;
-        int batched_tail_size = 16 * in_ch + 8 * in_ch + 8 * out_ch +
-                                align_buf_size;
-        /* OC-panel driver (filter > 24 KB): asm work + staging areas */
-        int panel_size = 24 * in_ch + 16 * 1024 + align_buf_size;
-        if ((int32_t)in_ch * out_ch <= 24 * 1024) {
-            panel_size = 0;
-        }
-        return max(max(existing_size, batched_tail_size), panel_size);
-    } else {
-        int32_t filter_row_size = filter_wd * in_ch;
-        int32_t window_len = filter_wd * filter_ht * in_ch;
-
-        /* Im2col path: filter_wd * in_ch < 16 but window_len >= 16 */
-        if (filter_row_size < 16 && window_len >= 16) {
-            int32_t window_len_aligned = (window_len + 15) & ~15;
-            /* filter_sum + aligned_filter_copy + im2col_buf + alignment padding */
-            int im2col_scratch = out_ch * 4 + 16 + out_ch * window_len_aligned + 16 + window_len_aligned;
-            return im2col_scratch + align_buf_size;
-        }
-
-        new_channels = (in_ch + 15) & ~15;
-
-        // Padded-input scratch: leading (top/left) padding from TFLite plus the
-        // trailing (bottom/right) padding derived from the output extent.
-        // Must match the padding applied in esp_nn_conv_s8_esp32s3().
-        int pad_right = max(0, (output_dims->width - 1) * stride_wd + filter_wd - pad_wd - input_wd);
-        int pad_bottom = max(0, (output_dims->height - 1) * stride_ht + filter_ht - pad_ht - input_ht);
-        if (pad_wd == 0 && pad_ht == 0 && pad_right == 0 && pad_bottom == 0) {
-            input_scratch = 0;
-        } else {
-            input_scratch = (input_wd + pad_wd + pad_right) * (input_ht + pad_ht + pad_bottom) * in_ch;
-        }
-        /* At most one of the two filter copies is ever made, so max(), not
-         * the sum. */
-        int32_t aligned_filter_row_size = ((filter_row_size + 15) / 16) * 16;
-        int row_padded_copy = aligned_filter_row_size * filter_ht * out_ch;
-        int pointer_align_copy = filter_wd * filter_ht * in_ch * out_ch;
-        filter_scratch = max(row_padded_copy, pointer_align_copy);
-
-        int offset_acc_scratch = out_ch * 4;
-        return input_scratch + filter_scratch + align_buf_size + offset_acc_scratch;
-    }
-    return align_buf_size;
-}
-
 void esp_nn_set_conv_scratch_buf_esp32s3(void *buf)
 {
     scratch_buffer = (int16_t *) buf;
+}
+
+/* The preferred buffer stays set. The 1x1 kernel stages its panels there
+ * when it fits, so a fully connected buffer in PSRAM does not slow it. */
+void esp_nn_conv_scratch_borrow_esp32s3(void *buf, void **scratch)
+{
+    *scratch = scratch_buffer;
+    scratch_buffer = (int16_t *) buf;
+}
+
+void esp_nn_conv_scratch_restore_esp32s3(void *scratch)
+{
+    scratch_buffer = (int16_t *) scratch;
 }
 
 void esp_nn_set_conv_preferred_scratch_buf_esp32s3(void *buf, size_t size)
@@ -643,6 +575,15 @@ void esp_nn_conv_s8_esp32s3(const data_dims_t *input_dims,
     const int32_t activation_min = conv_params->activation.min;
     const int32_t activation_max = conv_params->activation.max;
 
+    /* The fast paths fill pad cells with (int8_t)-input_offset.
+     * For input_offset -128 that value is 128, which does not fit int8.
+     * Use the reference for it. */
+    if (input_offset < -127) {
+        esp_nn_conv_s8_ansi_mt_split(input_dims, input, filter_dims, filter_data,
+                                     bias, output_dims, out_data, conv_params, quant_data);
+        return;
+    }
+
     /* Grouped conv (filter_ch < input_ch): run each group through the
      * optimized path via repacked slices; reference row-split otherwise. */
     if (channels != filter_dims->channels) {
@@ -654,9 +595,9 @@ void esp_nn_conv_s8_esp32s3(const data_dims_t *input_dims,
                 channels % filter_dims->channels == 0) {
             in_g.channels = filter_dims->channels;
             out_g.channels = output_dims->channels / groups;
-            const int inner = esp_nn_get_conv_scratch_size_esp32s3(
+            const int inner = esp_nn_conv_scratch_size_esp32s3_impl(
                     &in_g, filter_dims, &out_g, conv_params);
-            const int total = esp_nn_get_conv_scratch_size_esp32s3(
+            const int total = esp_nn_conv_scratch_size_esp32s3_impl(
                     input_dims, filter_dims, output_dims, conv_params);
             if (esp_nn_conv_s8_grouped_repack(
                     esp_nn_conv_s8_esp32s3, input_dims, input,
@@ -675,7 +616,10 @@ void esp_nn_conv_s8_esp32s3(const data_dims_t *input_dims,
     /* 1x1 stride-1 conv */
     if (filter_wd == 1 && filter_ht == 1 && pad_wd == 0 && pad_ht == 0 &&
             stride_wd == 1 && stride_ht == 1) {
-        if (channels % 8 == 0) {
+        /* The mult8 asm loads the input and stores the output 8 bytes at a
+         * time, so both must be 8-byte aligned. */
+        if (channels % 8 == 0 &&
+                (((uintptr_t)input | (uintptr_t)out_data) & 7) == 0) {
             int spatial_size = input_wd * input_ht;
             int filter_bytes = channels * out_channels;
             if (filter_bytes > 24 * 1024) {
@@ -694,7 +638,7 @@ void esp_nn_conv_s8_esp32s3(const data_dims_t *input_dims,
                 /* Cores split the output channels; outputs are disjoint,
                  * arithmetic unchanged. */
 #if ESP_NN_DUAL_CORE_SUPPORTED
-                if (esp_nn_dual_core_active() && out_channels >= 32) {
+                if (out_channels >= 32 && esp_nn_dual_core_begin()) {
                     const int oc0 = ((out_channels / 2) + 7) & ~7;
                     const int wneed = 24 * channels + 16 * 1024 + 64;
                     uint8_t *wscr = (uint8_t *)esp_nn_dual_core_scratch(wneed);
@@ -719,10 +663,12 @@ void esp_nn_conv_s8_esp32s3(const data_dims_t *input_dims,
                                     out_offset, out_shift + oc0, out_mult + oc0,
                                     activation_min, activation_max, panel_scratch);
                             esp_nn_dual_core_wait();
+                            esp_nn_dual_core_end();
                             return;
                         }
                         /* worker declined (nested or same-core call): single-core below */
                     }
+                    esp_nn_dual_core_end();
                 }
 #endif /* ESP_NN_DUAL_CORE_SUPPORTED */
                 esp_nn_conv_s8_mult8_1x1_oc_panel(
@@ -739,9 +685,9 @@ void esp_nn_conv_s8_esp32s3(const data_dims_t *input_dims,
                     required <= preferred_scratch_size) {
                 pointwise_scratch = preferred_scratch_buffer;
             }
-            /* Full asm path — requires mult8 channels + 8-byte aligned filter */
+            /* Full asm path. Requires mult8 channels + 8-byte aligned filter */
             esp_nn_conv_s8_mult8_1x1_batched_tail(
-                    input, input_wd, input_ht, channels, input_offset,
+                    input, spatial_size, channels, input_offset,
                     filter_data, bias, out_data, out_channels, out_offset,
                     out_shift, out_mult, activation_min, activation_max,
                     pointwise_scratch);
@@ -795,7 +741,10 @@ void esp_nn_conv_s8_esp32s3(const data_dims_t *input_dims,
         int32_t filter_alignment_padding = 16 - (filter_row_size & 15);
         int8_t *filter_data_aligned = (int8_t *) filter_data;
         int8_t *input_padded = (int8_t *) input;
-        int8_t *scratch_data = (int8_t *) scratch_buffer;
+        /* The asm reads the filter copy and the padded input with
+         * ee.vld.128, which drops the low 4 address bits. Align the copies
+         * to 16. The getter reserves 16 bytes for this. */
+        int8_t *scratch_data = (int8_t *)(((uintptr_t) scratch_buffer + 15) & ~(uintptr_t) 15);
         int new_input_wd = input_wd, new_input_ht = input_ht;
         if (filter_alignment_padding != 16) {
             // pad filter_data
@@ -852,7 +801,7 @@ void esp_nn_conv_s8_esp32s3(const data_dims_t *input_dims,
                 f_src += filter_ch_size;
             }
             // Pass input_offset=0 to assembly so it skips its pre-computation.
-            // Pass scratch_data as "bias" pointer — the assembly's bias-copy loop
+            // Pass scratch_data as "bias" pointer. The assembly's bias-copy loop
             // will read from scratch and write to scratch (identity, no-op).
             esp_nn_conv_s8_filter_aligned_input_padded_esp32s3(
                 input_padded, new_input_wd, new_input_ht, channels, 0,

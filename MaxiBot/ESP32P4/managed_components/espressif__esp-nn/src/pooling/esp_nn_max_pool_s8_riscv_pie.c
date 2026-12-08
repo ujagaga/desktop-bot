@@ -59,6 +59,10 @@ void esp_nn_max_pool_s8_riscv_pie(const int8_t *input,
             int32_t filter_y_end = min(filter_ht, input_ht - base_y);
             int32_t filter_x_end = min(filter_wd, input_wd - base_x);
 
+            /* A window can miss the input entirely when the padding is as
+             * wide as the filter. The result is then INT8_MIN, clamped. */
+            const int32_t fx_count = filter_x_end - filter_x_start;
+
             int8_t *out_ptr = output + (out_y * output_wd + out_x) * channels;
 
             /* Process channels in blocks of 16 */
@@ -68,20 +72,22 @@ void esp_nn_max_pool_s8_riscv_pie(const int8_t *input,
                 asm volatile ("esp.vmax.s8 q0, q6, q6 \n\t");
 
                 /* Accumulate max across filter window.
-                 * For fx loop: input channels are at stride=channels apart. */
-                for (int32_t fy = filter_y_start; fy < filter_y_end; fy++) {
+                 * For fx loop: input channels are at stride=channels apart.
+                 * The hardware loop needs fx_count > 0: it does not treat 0
+                 * as no iterations. */
+                for (int32_t fy = filter_y_start; fx_count > 0 && fy < filter_y_end; fy++) {
                     int32_t in_y = base_y + fy;
                     const int8_t *row_ptr = input + (in_y * input_wd + base_x + filter_x_start) * channels + ch_offset;
-                    int32_t fx_count = filter_x_end - filter_x_start;
 
                     asm volatile (
                         "mv     x30, %[ptr]              \n\t"
-                        /* zero-overhead loop; end label ON last body insn */
+                        /* for (k = 0; k < cnt; k++, p += channels) q0 = max(q0, p[0..15]); */
+                        ESP_NN_HWLOOP_BEGIN
                         "esp.lp.setup 0, %[cnt], 1f      \n\t"
                         "esp.vld.128.ip  q1, x30, 0      \n\t"
                         "esp.vmax.s8     q0, q0, q1      \n\t"
-                        "1:                              \n\t"
-                        "add    x30, x30, %[stride]      \n\t"
+                        ESP_NN_HWLOOP_LAST("add    x30, x30, %[stride]", 2)
+                        ESP_NN_HWLOOP_END
                         :
                         : [ptr] "r"(row_ptr), [cnt] "r"(fx_count),
                           [stride] "r"((int32_t)channels)

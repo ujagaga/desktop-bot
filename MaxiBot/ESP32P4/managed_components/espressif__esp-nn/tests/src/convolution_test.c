@@ -21,7 +21,6 @@
 
 void esp_nn_depthwise_conv_s8_test()
 {
-    uint32_t total_c = 0, total_opt = 0;
     int8_t *input = NULL, *filter_data = NULL;
     int8_t *out_data_c = NULL, *out_data_opt = NULL;
     int32_t *bias = NULL;
@@ -569,7 +568,7 @@ void esp_nn_depthwise_conv_s8_test()
             memset(scratch_guard, SCRATCH_GUARD_BYTE, SCRATCH_GUARD_SZ);
             esp_nn_set_depthwise_conv_scratch_buf(scratch_buf + align_sz);
         }
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 && CONFIG_NN_OPTIMIZED
         if (itr >= 10 && itr <= 12) {
             preferred_depthwise_scratch = ESP_NN_TEST_ALLOC(scratch_buf_size + 32);
             if (preferred_depthwise_scratch == NULL) {
@@ -598,7 +597,7 @@ void esp_nn_depthwise_conv_s8_test()
         esp_nn_depthwise_conv_s8_ansi(&input_dims, input, &filter_dims, filter_arg,
                                       bias_arg, &output_dims, out_data_c, &conv_params, &quant_data);
 
-        total_c = profile_c_end();
+        profile_c_end();
         profile_opt_start();
 
         /* Optimized function */
@@ -606,7 +605,7 @@ void esp_nn_depthwise_conv_s8_test()
                                  bias_arg, &output_dims, out_data_opt, &conv_params, &quant_data);
 
         /* disable profiler */
-        total_opt = profile_opt_end();
+        profile_opt_end();
 
         /* scan whole guard: extent, not just first hit */
         int overflow = 0;
@@ -645,13 +644,12 @@ void esp_nn_depthwise_conv_s8_test()
             goto dc_s8_cleanup;
         }
         TEST_PASS("[%3d] passed [pad: (%d, %d), stride: (%d, %d)"
-                  " out: (%3d,%3d), filter: (%d, %d,%3d), ch_mult %d]",
+                  " out: (%3d,%3d), filter: (%d, %d,%3d), ch_mult %d]\n",
                   itr, pad_wd, pad_ht, stride_wd, stride_ht, out_wd,
                   out_ht, filter_wd, filter_ht, channels, ch_mult);
-        printf("\tcycles: c %8"PRIu32", opt %8"PRIu32"\n", total_c, total_opt);
 
     dc_s8_cleanup:
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 && CONFIG_NN_OPTIMIZED
         esp_nn_set_depthwise_conv_preferred_scratch_buf_esp32s3(NULL, 0);
 #endif
         if (input_orig) {
@@ -689,7 +687,6 @@ void esp_nn_depthwise_conv_s8_test()
 
 void esp_nn_conv_s8_test()
 {
-    uint32_t total_c = 0, total_opt = 0;
     int32_t input_offset = 5; /* some number in [-128, 127] */
     int32_t activation_min = -125;
     int32_t activation_max = 122;
@@ -711,7 +708,8 @@ void esp_nn_conv_s8_test()
     uint16_t pad_wd, pad_ht, stride_wd, stride_ht;
 
     printf("\n######## Running %s ##########\n", __FUNCTION__);
-    for (int itr = 0; itr < 58; itr++) {
+    for (int itr = 0; itr < 67; itr++) {
+        int8_t *scratch_front = NULL; /* case 59: guard band before scratch */
         /* Reset quant params to defaults each iteration */
         input_offset = 5;
         out_offset = 3;
@@ -724,6 +722,11 @@ void esp_nn_conv_s8_test()
         int groups = 1;
 
         switch (itr) {
+        case 58: // 1x1 with more than 65535 positions: 32773x2 = 65546 (tail 2)
+            in_wd = 32773; in_ht = 2; in_channels = 8; out_channels = 8;
+            filter_ht = 1; filter_wd = 1; pad_wd = 0; pad_ht = 0;
+            stride_wd = 1; stride_ht = 1;
+            break;
         /* Input side smaller than the filter under TFLite SAME padding with
          * stride 2: the leading pad is 0, so (in - filter + pad) is negative.
          * Small in_channels sends these through the im2col path. */
@@ -744,6 +747,22 @@ void esp_nn_conv_s8_test()
             filter_ht = 3; filter_wd = 3; pad_wd = 0; pad_ht = 0;
             stride_wd = 2; stride_ht = 2;
             force_out_wd = 1; force_out_ht = 4;
+            break;
+        case 59: // 1x1 batched, 16 positions (tail 0), scratch 2 bytes off 16
+            in_wd = 4; in_ht = 4; in_channels = 8; out_channels = 8;
+            filter_ht = 1; filter_wd = 1; pad_wd = 0; pad_ht = 0;
+            stride_wd = 1; stride_ht = 1;
+            break;
+        case 60: // general path, scratch 4 bytes off a 16-byte boundary
+            in_wd = 6; in_ht = 6; in_channels = 6; out_channels = 8;
+            filter_ht = 3; filter_wd = 3; pad_wd = 1; pad_ht = 1;
+            stride_wd = 1; stride_ht = 1;
+            break;
+        case 66: // 1x1 with explicit pad 1: 4x4 -> 6x6, the border is pad only
+            in_wd = 4; in_ht = 4; in_channels = 3; out_channels = 4;
+            filter_ht = 1; filter_wd = 1; pad_wd = 1; pad_ht = 1;
+            stride_wd = 1; stride_ht = 1;
+            force_out_wd = 6; force_out_ht = 6;
             break;
         case 29: // grouped 1x1 conv (groups=4)
             in_wd = 8;
@@ -1342,6 +1361,39 @@ void esp_nn_conv_s8_test()
             stride_ht = 2;
             force_out_ht = 4; /* SAME: ceil(8/2); derived VALID value would be 3 */
             break;
+        /* 61-65: in_offset -128. Then -in_offset (128) does not fit int8, so a
+         * pad cell cannot be stored as -in_offset. 61, 62, 65 are padded;
+         * 63 and 64 are the unpadded controls. */
+        case 61: // 3x3 pad 1, in_ch 8
+            in_wd = 4; in_ht = 4; in_channels = 8; out_channels = 8;
+            filter_ht = 3; filter_wd = 3; pad_wd = 1; pad_ht = 1;
+            stride_wd = 1; stride_ht = 1;
+            input_offset = -128;
+            break;
+        case 62: // 3x3 pad 1, in_ch 3
+            in_wd = 5; in_ht = 5; in_channels = 3; out_channels = 8;
+            filter_ht = 3; filter_wd = 3; pad_wd = 1; pad_ht = 1;
+            stride_wd = 1; stride_ht = 1;
+            input_offset = -128;
+            break;
+        case 63: // 3x3 no pad
+            in_wd = 4; in_ht = 4; in_channels = 8; out_channels = 8;
+            filter_ht = 3; filter_wd = 3; pad_wd = 0; pad_ht = 0;
+            stride_wd = 1; stride_ht = 1;
+            input_offset = -128;
+            break;
+        case 64: // 1x1, in_ch not a multiple of 8
+            in_wd = 4; in_ht = 4; in_channels = 12; out_channels = 8;
+            filter_ht = 1; filter_wd = 1; pad_wd = 0; pad_ht = 0;
+            stride_wd = 1; stride_ht = 1;
+            input_offset = -128;
+            break;
+        case 65: // 3x3 pad 1, filter over 96 KB
+            in_wd = 6; in_ht = 6; in_channels = 64; out_channels = 192;
+            filter_ht = 3; filter_wd = 3; pad_wd = 1; pad_ht = 1;
+            stride_wd = 1; stride_ht = 1;
+            input_offset = -128;
+            break;
         default: // ch % 8 == 0
             in_wd = 8;
             in_ht = 8;
@@ -1525,16 +1577,25 @@ void esp_nn_conv_s8_test()
         int scratch_buf_size = esp_nn_get_conv_scratch_size(&input_dims, &filter_dims,
                                                             &output_dims, &conv_params);
         if (scratch_buf_size > 0) {
-            scratch_buf = ESP_NN_TEST_ALLOC(scratch_buf_size + 16);
+            /* Case 60: the scratch pointer is not 16-byte aligned. */
+            const int scratch_misalign = itr == 60 ? 4 : 0;
+            scratch_buf = ESP_NN_TEST_ALLOC(scratch_buf_size + 48 + scratch_misalign);
             if (scratch_buf == NULL) {
                 TEST_SKIP("[%3d] scratch_buf alloc failed size %d\n",
                           itr, scratch_buf_size);
                 goto conv_s8_cleanup;
             }
             int align_sz = 16 - (((int32_t) scratch_buf) & 0xf);
-            esp_nn_set_conv_scratch_buf(scratch_buf + align_sz);
+            if (itr == 59) {
+                /* Scratch 2 bytes past a 16-byte boundary, guarded in front. */
+                scratch_front = (int8_t *) scratch_buf + align_sz;
+                memset(scratch_front, 0xA5, 18);
+                esp_nn_set_conv_scratch_buf(scratch_front + 18);
+            } else {
+                esp_nn_set_conv_scratch_buf(scratch_buf + align_sz + scratch_misalign);
+            }
         }
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 && CONFIG_NN_OPTIMIZED
         /* 27/28: batched tail; 31: OC-panel driver, both with a preferred buffer. */
         if (itr == 27 || itr == 28 || itr == 31) {
             preferred_scratch_buf = ESP_NN_TEST_ALLOC(scratch_buf_size + 32);
@@ -1549,6 +1610,10 @@ void esp_nn_conv_s8_test()
         }
 #endif
 
+        /* Different fill per output, so unwritten bytes show as mismatches */
+        memset(out_data_c, 0x11, out_size);
+        memset(out_data_opt, 0x5a, out_size);
+
         /* enable profiler */
         profile_c_start();
 
@@ -1556,7 +1621,7 @@ void esp_nn_conv_s8_test()
         esp_nn_conv_s8_ansi(&input_dims, input, &filter_dims, filter_data,
                             test_bias, &output_dims, out_data_c, &conv_params, &quant_data);
 
-        total_c = profile_c_end();
+        profile_c_end();
         profile_opt_start();
 
         /* Optimized function */
@@ -1564,7 +1629,15 @@ void esp_nn_conv_s8_test()
                        test_bias, &output_dims, out_data_opt, &conv_params, &quant_data);
 
         /* disable profiler */
-        total_opt = profile_opt_end();
+        profile_opt_end();
+
+        for (int i = 0; scratch_front && i < 18; i++) {
+            if (scratch_front[i] != (int8_t) 0xA5) {
+                TEST_FAIL("[%3d] scratch underrun: wrote %d bytes before the"
+                          " scratch pointer\n", itr, 18 - i);
+                goto conv_s8_cleanup;
+            }
+        }
 
         bool ret = CHECK_EQUAL(out_data_c, out_data_opt, out_size);
         if (ret == false) {
@@ -1575,13 +1648,12 @@ void esp_nn_conv_s8_test()
             goto conv_s8_cleanup;
         }
         TEST_PASS("[%3d] passed [pad: (%d, %d), stride: (%d, %d)"
-                  " out: (%3d,%3d,%3d), filter: (%d, %d,%3d)]",
+                  " out: (%3d,%3d,%3d), filter: (%d, %d,%3d)]\n",
                   itr, pad_wd, pad_ht, stride_wd, stride_ht, out_wd, out_ht,
                   out_channels, filter_wd, filter_ht, in_channels);
-        printf("\tcycles: c %8"PRIu32", opt %8"PRIu32"\n", total_c, total_opt);
 
     conv_s8_cleanup:
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 && CONFIG_NN_OPTIMIZED
         esp_nn_set_conv_preferred_scratch_buf_esp32s3(NULL, 0);
 #endif
         /* Restore original filter pointer (may have been offset for alignment test) */

@@ -2,7 +2,7 @@
 
 /* Bump for every release; OTA installs a GitHub build only if this is higher.
  * Keep it a plain decimal integer: the robot parses this line from GitHub. */
-#define FIRMWARE_VERSION 1
+#define FIRMWARE_VERSION 5
 #define OTA_GITHUB_REPOSITORY "ujagaga/desktop-bot"
 #define OTA_GITHUB_BRANCH "main"
 #define OTA_FIRMWARE_DIRECTORY "MaxiBot/ESP32P4"
@@ -49,6 +49,11 @@
 /* Panel RAM is 240x320; the visible 76x284 window is centered in it. */
 #define LCD_X_GAP        18
 #define LCD_Y_GAP        82
+/* Blank margin in pixels where the casing covers the visible area. */
+#define LCD_PAD_LEFT     4
+#define LCD_PAD_TOP      4
+#define LCD_PAD_RIGHT    0
+#define LCD_PAD_BOTTOM   0
 
 /* MPU6050 (GY-521) on its own I2C port; port 0 is the camera's SCCB. */
 #define IMU_I2C_PORT     1
@@ -57,8 +62,9 @@
 #define IMU_I2C_ADDR     0x68
 /* Weight of the gyro in the X/Y complementary filter (rest: accelerometer). */
 #define IMU_GYRO_WEIGHT  0.98f
-/* TOF400C (VL53L1X) on the same bus. */
+/* VL53L5CX on the same bus; LPn high enables its I2C. */
 #define TOF_I2C_ADDR     0x29
+#define TOF_LPN_PIN      48
 
 /* Camera IR LEDs: P-channel MOSFET gate, LEDs allowed on with the pin low. */
 #define IR_CAM_LED_PIN   47
@@ -70,8 +76,13 @@
 #define HEAD_MIN_US      500
 #define HEAD_MAX_US      2500
 #define HEAD_CENTER_DEG  90
+/* Tilt range the casing allows; beyond it the servo stalls (5V drops). */
+#define HEAD_TILT_MIN_DEG 20
+#define HEAD_TILT_MAX_DEG 110
 /* The head moves toward the target at this speed instead of jumping. */
 #define HEAD_SPEED_DPS   120
+/* Acceleration and braking, so the servos do not jerk (current peaks). */
+#define HEAD_ACCEL_DPS2  240
 
 /* Audio: I2S0 master, full duplex, 16 kHz, 32-bit stereo slots.
  * INMP441 mics (L/R pin picks the slot) and the MAX98357A share BCLK/WS. */
