@@ -134,7 +134,7 @@ static void show_status(void)
         snprintf(l2, sizeof(l2), "Pass: %s", AP_PASSWORD[0] ? AP_PASSWORD : "none");
         lcd_text(s_ap_forced ? "Hotspot" : "Wi-Fi setup", l1, l2, "http://192.168.4.1");
     } else if (s_connected) {
-        lcd_wave(NULL, 0);  /* idle: a flat line, the voice waveform at rest */
+        lcd_wave(0);  /* idle: a flat line, the voice waveform at rest */
     } else {
         lcd_text("Connecting to", (char *)s_sta_cfg.sta.ssid, NULL, NULL);
     }
