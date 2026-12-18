@@ -109,6 +109,16 @@ static int cmd_head(int argc, char **argv)
     return 0;
 }
 
+float head_pan(void)
+{
+    return s_current[PAN];
+}
+
+void head_set_pan(float deg)
+{
+    s_target[PAN] = fminf(180, fmaxf(0, deg));
+}
+
 void head_register_command(void)
 {
     const esp_console_cmd_t cmd = {

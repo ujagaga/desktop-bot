@@ -3,12 +3,20 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_http_server.h"
+#include "config.h"
 
 void audio_start(void);
 
 /* Reads mono samples (32-bit, mic AUDIO_WAKE_MIC) for the wake word. Waits
  * up to 100 ms; returns the number read. */
 size_t audio_read(int32_t *samples, size_t count);
+
+/* Frames kept by audio_history(): the last 1.5 s of all four mics. */
+#define AUDIO_HISTORY_FRAMES (AUDIO_RATE * 3 / 2)
+
+/* Copies the newest `frames` frames (up to AUDIO_HISTORY_FRAMES) of four
+ * 32-bit samples, mic1-mic4, oldest first. */
+void audio_history(int32_t *out, size_t frames);
 
 /* Switches the MAX98357A on or off (its SD pin). */
 void audio_amp(bool on);

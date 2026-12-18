@@ -35,6 +35,7 @@
 #include "hwtest.h"
 #include "tof.h"
 #include "voice.h"
+#include "sound_dir.h"
 #include "config.h"
 
 
@@ -285,5 +286,6 @@ void app_main(void)
     tof_register_command();
     voice_register_command();
     lcd_register_command();
+    sound_dir_register_command();
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
 }

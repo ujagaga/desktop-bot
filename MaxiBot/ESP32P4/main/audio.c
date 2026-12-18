@@ -46,6 +46,8 @@ static SemaphoreHandle_t s_lock;         /* one test or recording at a time */
 static SemaphoreHandle_t s_rec_done;
 static StreamBufferHandle_t s_wake;      /* AUDIO_WAKE_MIC samples */
 static int32_t *volatile s_rec_buf;     /* recording in progress, filled by the task */
+static int32_t *s_hist;                  /* ring of AUDIO_HISTORY_FRAMES frames, mic1-mic4 */
+static volatile size_t s_hist_pos;       /* next frame to write */
 static volatile size_t s_rec_left;
 static volatile bool s_realign = true;
 static int s_offset;                     /* line A frames dropped (negative: line B) */
@@ -173,6 +175,12 @@ static void capture_task(void *arg)
             f[3] = s_a[i * 2 + 1];
             wake[i] = f[AUDIO_WAKE_MIC - 1];
         }
+        size_t pos = s_hist_pos;
+        for (int i = 0; i < CHUNK_FRAMES; i++) {
+            memcpy(s_hist + pos * MICS, frames + i * MICS, MICS * sizeof(int32_t));
+            pos = (pos + 1) % AUDIO_HISTORY_FRAMES;
+        }
+        s_hist_pos = pos;
         if (xStreamBufferSpacesAvailable(s_wake) >= sizeof(wake)) {
             xStreamBufferSend(s_wake, wake, sizeof(wake), 0);
         }
@@ -235,6 +243,8 @@ void audio_start(void)
     s_lock = xSemaphoreCreateMutex();
     s_rec_done = xSemaphoreCreateBinary();
     s_wake = xStreamBufferCreate(AUDIO_RATE / 4 * sizeof(int32_t), sizeof(int32_t));
+    s_hist = heap_caps_calloc(AUDIO_HISTORY_FRAMES * MICS, sizeof(int32_t), MALLOC_CAP_SPIRAM);
+    assert(s_hist != NULL);
     xTaskCreate(capture_task, "audio", 4096, NULL, 6, NULL);
 }
 
@@ -253,6 +263,15 @@ static esp_err_t record(int32_t *buf, size_t frames)
 size_t audio_read(int32_t *samples, size_t count)
 {
     return xStreamBufferReceive(s_wake, samples, count * sizeof(int32_t), pdMS_TO_TICKS(100)) / sizeof(int32_t);
+}
+
+void audio_history(int32_t *out, size_t frames)
+{
+    frames = MIN(frames, AUDIO_HISTORY_FRAMES);
+    size_t start = (s_hist_pos + AUDIO_HISTORY_FRAMES - frames) % AUDIO_HISTORY_FRAMES;
+    size_t first = MIN(frames, AUDIO_HISTORY_FRAMES - start);
+    memcpy(out, s_hist + start * MICS, first * MICS * sizeof(int32_t));
+    memcpy(out + first * MICS, s_hist, (frames - first) * MICS * sizeof(int32_t));
 }
 
 void audio_amp(bool on)

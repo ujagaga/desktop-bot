@@ -140,15 +140,28 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d['name'] for d in declared], ['people_present', 'set_language', 'broken', 'hello', 'show'])
         await self.provider.send_json({'toolCall': {'functionCalls': [
             {'id': '1', 'name': 'hello', 'args': {}}, {'id': '2', 'name': 'broken'}, {'id': '3', 'name': 'nope'}]}})
+        await self.provider.send_json({'serverContent': {'generationComplete': True}})
         responses = (await asyncio.wait_for(self.messages.get(), 2))['toolResponse']['functionResponses']
         self.assertEqual(responses, [
             {'id': '1', 'name': 'hello', 'response': {'result': 'Hi there'}},
             {'id': '2', 'name': 'broken', 'response': {'error': 'Command failed.'}},
             {'id': '3', 'name': 'nope', 'response': {'error': 'Unknown command.'}}])
         await self.provider.send_json({'toolCall': {'functionCalls': [{'id': '4', 'name': 'show'}]}})
+        await self.provider.send_json({'serverContent': {'generationComplete': True}})
         self.assertEqual(await ws.receive_json(timeout=2), {'type': 'display', 'clock': '14:32', 'seconds': 5})
         responses = (await asyncio.wait_for(self.messages.get(), 2))['toolResponse']['functionResponses']
         self.assertEqual(responses[0]['response'], {'result': '14:32'})
+        await ws.close()
+
+    async def test_tool_calls_of_one_turn_get_one_response(self):
+        ws = await self.connect()
+        await self.provider.send_json({'toolCall': {'functionCalls': [{'id': '1', 'name': 'hello'}]}})
+        await self.provider.send_json({'toolCall': {'functionCalls': [{'id': '2', 'name': 'hello'}]}})
+        await asyncio.sleep(0.2)
+        self.assertTrue(self.messages.empty())
+        await self.provider.send_json({'serverContent': {'generationComplete': True}})
+        responses = (await asyncio.wait_for(self.messages.get(), 2))['toolResponse']['functionResponses']
+        self.assertEqual([r['id'] for r in responses], ['1', '2'])
         await ws.close()
 
     async def test_language_defaults_to_serbian_and_persists(self):
@@ -157,6 +170,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.provider.send_json({'toolCall': {'functionCalls': [
             {'id': '1', 'name': 'set_language', 'args': {'language': 'en'}},
             {'id': '2', 'name': 'set_language', 'args': {'language': 'de'}}]}})
+        await self.provider.send_json({'serverContent': {'generationComplete': True}})
         responses = (await asyncio.wait_for(self.messages.get(), 2))['toolResponse']['functionResponses']
         self.assertEqual([r['response'] for r in responses], [{'result': 'saved'}, {'error': 'Use sr or en.'}])
         await ws.close()
@@ -169,6 +183,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await ws.receive_json(timeout=2))['names'], ['Alice'])
         # Nothing is pushed to Gemini; it asks with the people_present tool instead.
         await self.provider.send_json({'toolCall': {'functionCalls': [{'id': '1', 'name': 'people_present'}]}})
+        await self.provider.send_json({'serverContent': {'generationComplete': True}})
         reply = (await asyncio.wait_for(self.messages.get(), 2))['toolResponse']['functionResponses'][0]
         self.assertIn('Alice', reply['response']['result'])
         await ws.close()

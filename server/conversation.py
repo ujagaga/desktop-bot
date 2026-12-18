@@ -241,6 +241,9 @@ def save_language(config, path, language):
 
 async def gemini_messages(device, upstream, commands, seen, config, language_file):
     downsampler = Downsampler()
+    # gemini-4-live sends each call of one turn in its own toolCall message and speaks after every
+    # toolResponse; answering them together at the end of the turn gives one reply, not one per call.
+    pending = []
     async for message in upstream:
         if message.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
             continue
@@ -257,8 +260,11 @@ async def gemini_messages(device, upstream, commands, seen, config, language_fil
                 else:
                     response = await run_command(commands, call, device)
                 responses.append({'id': call.get('id'), 'name': call.get('name'), 'response': response})
-            await upstream.send_json({'toolResponse': {'functionResponses': responses}})
+            pending += responses
         content = data.get('serverContent', {})
+        if pending and (content.get('generationComplete') or content.get('turnComplete')):
+            await upstream.send_json({'toolResponse': {'functionResponses': pending}})
+            pending = []
         if content.get('interrupted'):
             await device.send_json({'type': 'interrupted'})
         else:

@@ -20,6 +20,7 @@
 extern "C" {
 #include "audio.h"
 #include "cmd.h"
+#include "sound_dir.h"
 #include "voice.h"
 }
 #include "wake_word.h"
@@ -151,6 +152,7 @@ void checkDetection() {
 
   detectionCount = detectionCount + 1;
   ESP_LOGI(TAG, "\"hey jarvis\" detected");
+  sound_dir_turn_head();
   voice_start();
   memset(probabilities, 0, sizeof(probabilities));
   ignoreSlices = -MIN_SLICES_BEFORE_DETECTION;
