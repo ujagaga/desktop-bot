@@ -12,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "nvs.h"
 #include "cmd.h"
 #include "config.h"
 #include "font.h"
@@ -106,7 +107,14 @@ void lcd_init(void)
         .flags.output_invert = !LCD_BL_ON,
     };
     ESP_ERROR_CHECK(ledc_channel_config(&channel));
-    lcd_backlight(100);
+    /* The last `bl` setting, saved in NVS; 100 until one is saved. */
+    uint8_t percent = 100;
+    nvs_handle_t nvs;
+    if (nvs_open("lcd", NVS_READONLY, &nvs) == ESP_OK) {
+        nvs_get_u8(nvs, "bl", &percent);
+        nvs_close(nvs);
+    }
+    lcd_backlight(percent <= 100 ? percent : 100);
 }
 
 static int s_backlight;
@@ -128,6 +136,12 @@ static int cmd_bl(int argc, char **argv)
             return 1;
         }
         lcd_backlight(percent);
+        nvs_handle_t nvs;
+        if (nvs_open("lcd", NVS_READWRITE, &nvs) == ESP_OK) {
+            nvs_set_u8(nvs, "bl", (uint8_t)percent);
+            nvs_commit(nvs);
+            nvs_close(nvs);
+        }
     } else if (argc != 1) {
         cmd_printf("ERR bl [0-100]\n");
         return 1;
@@ -140,7 +154,7 @@ void lcd_register_command(void)
 {
     const esp_console_cmd_t cmd = {
         .command = "bl",
-        .help = "bl | bl <0-100>   LCD backlight brightness in percent (100 after boot)",
+        .help = "bl | bl <0-100>   LCD backlight brightness in percent (saved)",
         .func = cmd_bl,
     };
     cmd_register(&cmd);
