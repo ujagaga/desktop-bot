@@ -2,7 +2,7 @@
 
 /* Bump for every release; OTA installs a GitHub build only if this is higher.
  * Keep it a plain decimal integer: the robot parses this line from GitHub. */
-#define FIRMWARE_VERSION 10
+#define FIRMWARE_VERSION 11
 #define OTA_GITHUB_REPOSITORY "ujagaga/desktop-bot"
 #define OTA_GITHUB_BRANCH "main"
 #define OTA_FIRMWARE_DIRECTORY "MaxiBot/ESP32P4"
@@ -77,8 +77,8 @@
 #define HEAD_MAX_US      2500
 #define HEAD_CENTER_DEG  90
 /* +1 if a larger pan angle turns the head to its left (seen from behind),
- * -1 if to its right. Used to turn toward a voice. -1: +1 turned away (user). */
-#define HEAD_PAN_LEFT    -1
+ * -1 if to its right. Used to turn toward a voice; +1 confirmed (user). */
+#define HEAD_PAN_LEFT    1
 /* Tilt range the casing allows; beyond it the servo stalls (5V drops). */
 #define HEAD_TILT_MIN_DEG 20
 #define HEAD_TILT_MAX_DEG 160

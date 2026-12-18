@@ -13,7 +13,7 @@
 .switch input:checked { background: var(--green); } .switch input:checked::before { left: 23px; }
 @media (max-width: 760px) { .robot-layout { grid-template-columns: 1fr; } }
 </style>
-<header class="page-header"><div><span class="eyebrow">ROBOT</span><h1>MaxiBot<span class="heading-dot">.</span></h1><p class="muted" id="status">{{ robot }}</p></div><a class="secondary" href="{{ url_for('index') }}">Known faces</a></header>
+<header class="page-header"><div><span class="eyebrow">ROBOT</span><h1>MaxiBot<span class="heading-dot">.</span></h1><p class="muted">{{ robot }} · firmware <span id="firmware">?</span></p><p class="muted" id="status"></p></div><a class="secondary" href="{{ url_for('index') }}">Known faces</a></header>
 <div class="robot-layout">
 <section class="panel robot-view"><img src="http://{{ robot }}:81/stream" alt="MaxiBot camera"></section>
 <section class="panel robot-controls" aria-label="Head controls">
@@ -33,13 +33,14 @@ async function command(cmd) {
   $('status').textContent = result.reply || result.error;
   // "HEAD pan 90.0 tilt 90.0 (target ...)": show the target the robot accepted.
   const match = /target ([\d.]+) ([\d.]+)/.exec(result.reply || '');
-  if (match) for (const [axis, value] of [['pan', match[1]], ['tilt', match[2]]]) {
+  // Larger pan turns the head left, so the slider runs 180 - pan: drag right, head turns right.
+  if (match) for (const [axis, value] of [['pan', 180 - match[1]], ['tilt', match[2]]]) {
     $(axis).value = Math.round(value); $(axis + '-value').textContent = Math.round(value);
   }
 }
 for (const axis of ['pan', 'tilt']) {
   $(axis).oninput = () => { $(axis + '-value').textContent = $(axis).value; };
-  $(axis).onchange = () => command(`head ${$('pan').value} ${$('tilt').value}`);
+  $(axis).onchange = () => command(`head ${180 - $('pan').value} ${$('tilt').value}`);
 }
 $('center').onclick = () => command('head center');
 $('bl').oninput = () => { $('bl-value').textContent = $('bl').value; };
@@ -52,6 +53,9 @@ $('irled').onchange = async () => {
   $('irled').checked = match ? match[1] === 'on' : !$('irled').checked;
 };
 command('head').then(async () => {
+  await command('ota');
+  const version = /FIRMWARE (\d+)/.exec($('status').textContent);
+  if (version) $('firmware').textContent = version[1];
   await command('bl');
   const match = /BACKLIGHT (\d+)/.exec($('status').textContent);
   if (match) { $('bl').value = match[1]; $('bl-value').textContent = match[1]; }

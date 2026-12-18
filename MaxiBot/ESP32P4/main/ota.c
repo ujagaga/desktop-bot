@@ -314,8 +314,12 @@ void ota_start(void)
 
 static int cmd_ota(int argc, char **argv)
 {
+    if (argc == 1) {
+        cmd_printf("FIRMWARE %d\n", FIRMWARE_VERSION);
+        return 0;
+    }
     if (argc != 2 || strcmp(argv[1], "check") != 0) {
-        cmd_printf("ERR ota check\n");
+        cmd_printf("ERR ota [check]\n");
         return 1;
     }
     if (!s_connected || s_pending) {
@@ -331,7 +335,7 @@ void ota_register_command(void)
 {
     const esp_console_cmd_t cmd = {
         .command = "ota",
-        .help = "ota check   look for newer firmware on GitHub",
+        .help = "ota   firmware version\nota check   look for newer firmware on GitHub",
         .func = cmd_ota,
     };
     cmd_register(&cmd);
