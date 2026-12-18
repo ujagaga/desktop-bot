@@ -5,20 +5,18 @@
 Pipeline: YuNet detect -> 5-point align -> SFace embed -> cosine match.
 Known faces live in faces/<name>/*.jpg and are all matched together.
 
-GET  /          Google-login-protected face list and upload form
-GET  /drive     Google-login-protected robot drive page (camera + hold-to-drive buttons)
-POST /recognize API key + image (raw body or multipart) -> recognized names
-POST /enroll    API key or login session + CSRF token, image + name -> enrollment
+The browser UI has no login: it is meant for the home LAN only.
+
+GET  /                 face list and upload form
+GET  /maxibot          MaxiBot camera stream and head controls
+POST /maxibot/command  CSRF token + cmd -> MaxiBot console reply (proxied to the robot's /command)
+POST /recognize        API key + image (raw body or multipart) -> recognized names
+POST /enroll           API key, or CSRF token from the page, + image + name -> enrollment
 """
 
-import hashlib
-import hmac
 import io
-import json
 import pathlib
 import re
-import time
-from functools import wraps
 from hmac import compare_digest
 from uuid import uuid4
 
@@ -27,8 +25,8 @@ from helper import csrf_token, decode, image_from_request, list_people, thumbnai
 
 import cv2
 import numpy as np
-from authlib.integrations.flask_client import OAuth
-from flask import Flask, jsonify, render_template, request, session, redirect, url_for, abort, send_file
+import requests
+from flask import Flask, jsonify, render_template, request, session, abort, send_file
 
 MODELS = pathlib.Path(__file__).parent / "models"
 FACES = pathlib.Path(__file__).parent / "faces"
@@ -95,47 +93,12 @@ app.config.update(
     MAX_CONTENT_LENGTH=10 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=getattr(appsettings, "COOKIE_SECURE", False),
 )
 if not all((appsettings.API_KEY, appsettings.SECRET_KEY)):
     raise RuntimeError("Configure API_KEY and SECRET_KEY in appsettings.py")
 
-# Resolve relative paths against the project, independent of the working directory.
-secrets_path = pathlib.Path(getattr(appsettings, "GOOGLE_CLIENT_SECRETS_FILE", "client_secret.json"))
-if not secrets_path.is_absolute():
-    secrets_path = pathlib.Path(__file__).parent / secrets_path
-ALLOWED_EMAILS = {email.strip().casefold() for email in getattr(appsettings, "ALLOWED_EMAILS", [])}
-oauth = OAuth(app)
-google = None
-if secrets_path.is_file():
-    with secrets_path.open() as source:
-        credentials = json.load(source)["web"]
-    google = oauth.register(
-        name="google",
-        client_id=credentials["client_id"],
-        client_secret=credentials["client_secret"],
-        server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-        client_kwargs={"scope": "openid email profile"},
-    )
-
-
-def logged_in():
-    user = session.get("user", {})
-    return bool(user.get("sub") and user.get("email") in ALLOWED_EMAILS)
-
-
 app.jinja_env.globals["csrf_token"] = csrf_token
-
-
-def login_required(view):
-    @wraps(view)
-    def wrapped(*args, **kwargs):
-        if not logged_in():
-            if request.method == "GET":
-                return redirect(url_for("login"))
-            return jsonify(error="login required"), 401
-        return view(*args, **kwargs)
-    return wrapped
+ROBOT_HOST = getattr(appsettings, "ROBOT_HOST", "192.168.1.110")
 
 
 @app.before_request
@@ -158,84 +121,27 @@ def too_large(error):
     return jsonify(error="image must be smaller than 10 MB"), 413
 
 
-@app.get("/login")
-def login():
-    if logged_in():
-        return redirect(url_for("index"))
-    error = None
-    if google is None or not ALLOWED_EMAILS:
-        error = "Google login is not configured. Set up client_secret.json and ALLOWED_EMAILS on the server."
-    return render_template("login.html", error=error)
-
-
-@app.get("/auth/google")
-def google_login():
-    if google is None or not ALLOWED_EMAILS:
-        return render_template("login.html", error="Google login is not configured."), 503
-    session.clear()
-    return google.authorize_redirect(
-        url_for("oauth2callback", _external=True,
-                _scheme="http" if request.host.split(":", 1)[0] in {"localhost", "127.0.0.1"} else "https"),
-        prompt="select_account",
-    )
-
-
-@app.get("/oauth2callback")
-def oauth2callback():
-    if google is None or not ALLOWED_EMAILS:
-        return render_template("login.html", error="Google login is not configured."), 503
-    try:
-        # Authlib validates OAuth state and the ID token's signature, issuer,
-        # audience, expiry and nonce before providing these identity claims.
-        token = google.authorize_access_token()
-        user = token.get("userinfo", {})
-        email = user.get("email", "").strip().casefold()
-        if not user.get("sub") or user.get("email_verified") is not True or email not in ALLOWED_EMAILS:
-            session.clear()
-            return render_template("login.html", error="This Google account is not authorized."), 403
-    except Exception:
-        session.clear()
-        return render_template("login.html", error="Google login failed. Please try again."), 400
-    session.clear()
-    session["user"] = {"sub": user["sub"], "email": email}
-    return redirect(url_for("index"))
-
-
-@app.post("/logout")
-@login_required
-def logout():
-    session.clear()
-    return redirect(url_for("login"))
-
-
 @app.get("/")
-@login_required
 def index():
     people = list_people(FACES, KNOWN_FACES)
     return render_template("index.html", people=people)
 
 
-def drive_token():
-    """Short-lived token for the gateway's /robot/drive WebSocket (checked in conversation.py)."""
-    expiry = int(time.time()) + 60
-    signature = hmac.new(appsettings.API_KEY.encode(), f"drive:{expiry}".encode(), hashlib.sha256).hexdigest()
-    return f"{expiry}.{signature}"
+@app.get("/maxibot")
+def maxibot():
+    return render_template("maxibot.html", robot=ROBOT_HOST)
 
 
-@app.get("/drive")
-@login_required
-def drive():
-    return render_template("drive.html", token=drive_token())
-
-
-@app.get("/drive/token")
-@login_required
-def drive_token_refresh():
-    return jsonify(token=drive_token())
+@app.post("/maxibot/command")
+def maxibot_command():
+    try:
+        reply = requests.get(f"http://{ROBOT_HOST}/command", params={"cmd": request.form.get("cmd", "")}, timeout=5)
+    except requests.RequestException:
+        return jsonify(error="MaxiBot is not reachable"), 502
+    return jsonify(reply=reply.text)
 
 
 @app.get("/photos/<name>/<filename>")
-@login_required
 def photo(name, filename):
     path = (FACES / name / filename).resolve()
     if (not NAME_RE.fullmatch(name) or not path.is_relative_to(FACES.resolve())
@@ -273,9 +179,7 @@ def recognize():
 
 @app.post("/enroll")
 def enroll():
-    # API keys are validated above; browser uploads require a session and CSRF.
-    if "X-API-Key" not in request.headers and not logged_in():
-        return jsonify(error="login or API key required"), 401
+    # API keys are validated above; browser uploads carry the page's CSRF token.
     name = request.form.get("name", "").strip()
     if not NAME_RE.fullmatch(name):
         return jsonify(error="name must be 1-32 chars of letters, digits, _ or -"), 400

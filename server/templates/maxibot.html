@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}MaxiBot{% endblock %}
+{% block content %}
+<style>
+.robot-layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(260px, 1fr); gap: 24px; align-items: start; margin-top: 30px; }
+.robot-view { aspect-ratio: 1; display: grid; place-items: center; background: #111820; color: #bac5d1; }
+.robot-view img { width: 100%; height: 100%; object-fit: contain; }
+.robot-controls { padding: 24px; display: grid; gap: 22px; }
+.robot-controls label { display: grid; gap: 6px; } .robot-controls input { width: 100%; }
+.robot-controls .switch { display: flex; align-items: center; gap: 12px; cursor: pointer; }
+.switch input { appearance: none; width: 44px; height: 24px; margin: 0; flex: none; border-radius: 12px; background: #c9d1c4; position: relative; cursor: pointer; transition: background .15s; }
+.switch input::before { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: white; transition: left .15s; }
+.switch input:checked { background: var(--green); } .switch input:checked::before { left: 23px; }
+@media (max-width: 760px) { .robot-layout { grid-template-columns: 1fr; } }
+</style>
+<header class="page-header"><div><span class="eyebrow">ROBOT</span><h1>MaxiBot<span class="heading-dot">.</span></h1><p class="muted" id="status">{{ robot }}</p></div><a class="secondary" href="{{ url_for('index') }}">Known faces</a></header>
+<div class="robot-layout">
+<section class="panel robot-view"><img src="http://{{ robot }}:81/stream" alt="MaxiBot camera"></section>
+<section class="panel robot-controls" aria-label="Head controls">
+<label>Pan <strong id="pan-value">90</strong><input id="pan" type="range" min="0" max="180" value="90"></label>
+<label>Tilt <strong id="tilt-value">90</strong><input id="tilt" type="range" min="20" max="160" value="90"></label>
+<button class="secondary" type="button" id="center">Center</button>
+<label class="switch"><input type="checkbox" role="switch" id="irled">IR LEDs</label>
+</section></div>
+<script>
+const $ = id => document.getElementById(id);
+async function command(cmd) {
+  const body = new FormData();
+  body.append('cmd', cmd);
+  body.append('csrf_token', {{ csrf_token()|tojson }});
+  const result = await (await fetch('{{ url_for("maxibot_command") }}', {method: 'POST', body})).json();
+  $('status').textContent = result.reply || result.error;
+  // "HEAD pan 90.0 tilt 90.0 (target ...)": show the target the robot accepted.
+  const match = /target ([\d.]+) ([\d.]+)/.exec(result.reply || '');
+  if (match) for (const [axis, value] of [['pan', match[1]], ['tilt', match[2]]]) {
+    $(axis).value = Math.round(value); $(axis + '-value').textContent = Math.round(value);
+  }
+}
+for (const axis of ['pan', 'tilt']) {
+  $(axis).oninput = () => { $(axis + '-value').textContent = $(axis).value; };
+  $(axis).onchange = () => command(`head ${$('pan').value} ${$('tilt').value}`);
+}
+$('center').onclick = () => command('head center');
+// The robot has no IR LED state query; it boots with them off. The reply is "IR LEDs on|off".
+$('irled').onchange = async () => {
+  await command('irled ' + ($('irled').checked ? 'on' : 'off'));
+  // Show what the robot confirmed; without a reply the switch goes back.
+  const match = /IR LEDs (on|off)/.exec($('status').textContent);
+  $('irled').checked = match ? match[1] === 'on' : !$('irled').checked;
+};
+command('head');
+</script>
+{% endblock %}

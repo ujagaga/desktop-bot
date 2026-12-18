@@ -4,16 +4,12 @@
 import asyncio
 import base64
 import binascii
-import contextlib
 import glob
-import hashlib
-import hmac
 import importlib.util
 import json
 import logging
 import os
 import secrets
-import time
 from datetime import datetime, timezone
 from hmac import compare_digest
 
@@ -41,8 +37,6 @@ LANGUAGE_FILE = web.AppKey('language_file', str)
 COMMANDS = web.AppKey('commands', dict)
 # Session id -> (device, seen, http) so the robot's camera can POST /snapshot into it.
 SNAPSHOT_TARGETS = web.AppKey('snapshot_targets', dict)
-# Drive page relay: {'camera': robot CAM WebSocket or None, 'viewers': set of browser WebSockets}.
-DRIVE = web.AppKey('drive', dict)
 
 
 def settings():
@@ -109,7 +103,7 @@ LANGUAGE_TOOL = {'name': 'set_language', 'description': 'Call when the user spea
 
 
 def setup_message(config, now=None, commands=None):
-    # Gemini has no clock: give it the Pi's local date and time at session start.
+    # Gemini has no clock: give it the server's local date and time at session start.
     now = now or datetime.now().astimezone()
     clock = now.strftime(' Current local date and time at the start of this conversation: %A, %d %B %Y, %H:%M (UTC%z).')
     generation = {'responseModalities': ['AUDIO']}
@@ -139,9 +133,7 @@ def load_commands(folder):
     """Each commands/<name>.py defines DESCRIPTION and run(); Gemini calls it as tool <name>.
 
     run() returns the text to say, or a dict with 'say' and optional robot display fields: 'clock'
-    (big time text), or 'face' (0-15) and 'text' (footer under the face, or full screen without one);
-    'seconds' shows them that long instead of until the session ends. 'sleep': True puts the robot
-    to sleep once Gemini has finished speaking.
+    (big time text) or 'text'; 'seconds' shows them that long instead of until the session ends.
     """
     commands = {}
     for path in sorted(glob.glob(os.path.join(folder, '[!_]*.py'))):
@@ -162,13 +154,11 @@ async def run_command(commands, call, device):
         if not isinstance(result, dict):
             return {'result': str(result)}
         display = {'type': 'display'}
-        for key, kind in [('clock', str), ('face', int), ('text', str), ('seconds', int)]:
+        for key, kind in [('clock', str), ('text', str), ('seconds', int)]:
             if key in result:
                 display[key] = kind(result[key])
         if len(display) > 1:
             await device.send_json(display)
-        if result.get('sleep'):
-            await device.send_json({'type': 'sleep'})
         return {'result': str(result.get('say', ''))}
     except Exception as error:
         logger.warning('Command %s failed: %s', call['name'], type(error).__name__)
@@ -294,7 +284,7 @@ async def conversation(request):
         return web.json_response({'error': 'invalid or missing API key'}, status=401)
     config = request.app[CONFIG]
     if not config['gemini_key']:
-        return web.json_response({'error': 'Configure GEMINI_API_KEY on the Pi.'}, status=503)
+        return web.json_response({'error': 'Configure GEMINI_API_KEY on the server.'}, status=503)
     sessions = request.app[SESSIONS]
     if len(sessions) >= config['max_sessions']:
         return web.json_response({'error': 'Conversation capacity reached.'}, status=429)
@@ -381,97 +371,8 @@ async def snapshot(request):
     return web.json_response({'names': names})
 
 
-def drive_token_valid(token, api_key, now=None):
-    """Token from the server UI's /drive page: '<expiry>.<HMAC-SHA256(API_KEY, drive:<expiry>)>'."""
-    expiry, _, signature = token.partition('.')
-    if not expiry.isdigit() or int(expiry) < (now or time.time()):
-        return False
-    expected = hmac.new(api_key.encode(), f'drive:{expiry}'.encode(), hashlib.sha256).hexdigest()
-    return compare_digest(signature.encode(), expected.encode())
-
-
-async def drive_status(state):
-    for viewer in list(state['viewers']):
-        with contextlib.suppress(ConnectionResetError):  # a closing browser tab
-            await viewer.send_json({'type': 'status', 'camera': state['camera'] is not None})
-
-
-async def camera_link(request):
-    """The robot CAM's persistent link: JPEG frames in while asked, drive commands out.
-
-    {"type": "snapshot", "session": id} marks the next binary frame as that voice session's snapshot.
-    """
-    if not authorized(request):
-        return web.json_response({'error': 'invalid or missing API key'}, status=401)
-    ws = web.WebSocketResponse(max_msg_size=MAX_MESSAGE, heartbeat=30)
-    await ws.prepare(request)
-    state = request.app[DRIVE]
-    previous, state['camera'] = state['camera'], ws
-    if previous:
-        await previous.close()
-    try:
-        await ws.send_json({'type': 'stream', 'on': bool(state['viewers'])})
-        await drive_status(state)
-        snapshot_session = None
-        async for message in ws:
-            if message.type == aiohttp.WSMsgType.TEXT:
-                with contextlib.suppress(ValueError, AttributeError):
-                    data = json.loads(message.data)
-                    if data.get('type') == 'snapshot':
-                        snapshot_session = str(data.get('session'))
-            elif message.type == aiohttp.WSMsgType.BINARY and snapshot_session:
-                target = request.app[SNAPSHOT_TARGETS].get(snapshot_session)
-                snapshot_session = None
-                if target:
-                    try:
-                        await observe(message.data, *target, request.app[CONFIG])
-                    except ValueError as error:
-                        logger.warning('Camera snapshot failed: %s', error)
-            elif message.type == aiohttp.WSMsgType.BINARY:
-                for viewer in list(state['viewers']):
-                    with contextlib.suppress(ConnectionResetError):  # a closing browser tab
-                        await viewer.send_bytes(message.data)
-    finally:
-        if state['camera'] is ws:
-            state['camera'] = None
-            await drive_status(state)
-    return ws
-
-
-async def drive_link(request):
-    """Browser drive page: receives frames; sends {"dir": f|b|l|r, "speed": 0-100} every 100 ms while held, s on release."""
-    if not drive_token_valid(request.query.get('token', ''), request.app[CONFIG]['api_key']):
-        return web.json_response({'error': 'invalid or expired drive token'}, status=401)
-    ws = web.WebSocketResponse(heartbeat=30)
-    await ws.prepare(request)
-    state = request.app[DRIVE]
-    state['viewers'].add(ws)
-    try:
-        await ws.send_json({'type': 'status', 'camera': state['camera'] is not None})
-        if state['camera'] and len(state['viewers']) == 1:
-            await state['camera'].send_json({'type': 'stream', 'on': True})
-        async for message in ws:
-            if message.type != aiohttp.WSMsgType.TEXT:
-                continue
-            try:
-                data = json.loads(message.data)
-            except ValueError:
-                continue
-            speed = data.get('speed') if isinstance(data, dict) else None
-            if (data.get('dir') in ('f', 'b', 'l', 'r', 's') and type(speed) is int and 0 <= speed <= 100
-                    and state['camera']):
-                await state['camera'].send_json({'type': 'drive', 'dir': data['dir'], 'speed': speed})
-    finally:
-        state['viewers'].discard(ws)
-        if not state['viewers'] and state['camera']:
-            await state['camera'].send_json({'type': 'stream', 'on': False})
-    return ws
-
-
 async def shutdown(app):
-    drive = app[DRIVE]
-    links = list(app[SESSIONS]) + list(drive['viewers']) + ([drive['camera']] if drive['camera'] else [])
-    await asyncio.gather(*(ws.close(code=1001, message=b'Server shutdown') for ws in links))
+    await asyncio.gather(*(ws.close(code=1001, message=b'Server shutdown') for ws in list(app[SESSIONS])))
 
 
 def create_app(config=None, gemini_url=GEMINI_URL, voice_file=None, commands_dir=None):
@@ -496,13 +397,10 @@ def create_app(config=None, gemini_url=GEMINI_URL, voice_file=None, commands_dir
     app[GEMINI_ENDPOINT] = gemini_url
     app[SESSIONS] = set()
     app[SNAPSHOT_TARGETS] = {}
-    app[DRIVE] = {'camera': None, 'viewers': set()}
     app.router.add_get('/health', health)
     app.router.add_get('/conversation', conversation)
     app.router.add_route('*', '/voice', voice)
     app.router.add_post('/snapshot', snapshot)
-    app.router.add_get('/robot/camera', camera_link)
-    app.router.add_get('/robot/drive', drive_link)
     app.on_shutdown.append(shutdown)
     return app
 

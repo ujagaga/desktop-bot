@@ -2,7 +2,6 @@ flask
 numpy
 opencv-python-headless
 gunicorn
-Authlib
 requests
 
 aiohttp>=3.12,<4

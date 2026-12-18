@@ -1,11 +1,10 @@
 """Copy to appsettings.py and configure locally. Never commit credentials."""
 API_KEY = ""
 SECRET_KEY = ""
-COOKIE_SECURE = False
-GOOGLE_CLIENT_SECRETS_FILE = "client_secret.json"
-ALLOWED_EMAILS = ["you@example.com"]
+# MaxiBot address for the /maxibot page (camera stream and head commands).
+ROBOT_HOST = "192.168.1.110"
 
-# Gemini conversation gateway (port 8041); cloud key stays on the Pi.
+# Gemini conversation gateway (port 8041); cloud key stays on the server.
 GEMINI_API_KEY = ""
 GEMINI_MODEL = "gemini-3.1-flash-live-preview"
 GEMINI_MAX_SESSIONS = 2

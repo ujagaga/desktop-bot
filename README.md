@@ -1,21 +1,24 @@
 # Familiar — face recognition server
 
-A Python face recognition server intended for a Raspberry Pi 4, with a browser
-interface for managing known faces and a webcam client for recognition and enrollment.
+A Python server for MaxiBot (`MaxiBot/`), running on the home computer
+**Gecko** and reached on the home LAN at `http://Gecko.local:8040` (web UI and
+face recognition) and `ws://Gecko.local:8041` (Gemini voice gateway). It has a
+browser interface for managing known faces, a MaxiBot camera and head page, and
+a webcam client for recognition and enrollment.
 It uses OpenCV YuNet for face detection and SFace for recognition.
 
 ## Project layout
 
 - `server/`: recognition API, Gemini gateway, settings, templates, models, and photos.
 - `client/`: webcam client and its private `clientsettings.py`.
-- `install.sh`: Pi installer entry point; runs `server/install.sh`.
-- `.venv-server/`: Pi server environment, kept at the project root for upgrades.
+- `install.sh`: installer entry point; runs `server/install.sh`.
+- `.venv-server/`: server environment, kept at the project root for upgrades.
 
-## Install as a Raspberry Pi service
+## Install as a service
 
-Use **64-bit Raspberry Pi OS (arm64)** with internet access and a normal user
+Use **64-bit Debian or Ubuntu (arm64)** with internet access and a normal user
 account that has sudo access. Keep this project in a permanent, user-writable
-folder, for example `/home/pi/desktop-bot`. Paths must not contain spaces or
+folder, for example `/home/rada/Projects/desktop-bot`. Paths must not contain spaces or
 special characters.
 
 From the project folder, run:
@@ -37,8 +40,18 @@ The installer asks for sudo access for system packages and service setup. It:
 - Checks application startup, then installs and starts `face-recognition.service`
   and enables it at boot.
 
-Configure Google login as described below, then open the server in your browser.
-The webcam client runs separately; it is not installed as a service on the Pi.
+Then open `http://Gecko.local:8040` in a browser. The webcam client runs
+separately; it is not installed as a service.
+
+`Gecko.local` comes from Avahi (mDNS). With Docker installed, Avahi also
+publishes the `docker0` address (172.17.0.1), which the robot cannot reach.
+Limit it to the Wi-Fi interface once:
+
+```bash
+sudo sed -i 's/^#\?allow-interfaces=.*/allow-interfaces=wlan0/' /etc/avahi/avahi-daemon.conf
+sudo systemctl restart avahi-daemon
+avahi-resolve -4 -n Gecko.local   # expect 192.168.1.5
+```
 
 ```bash
 sudo systemctl status face-recognition.service
@@ -57,19 +70,6 @@ After updating the project or dependencies, rerun `bash install.sh`. It preserve
 settings and photos and restarts the service. Stop any manually started server
 using port 8040 before installing. Package installation requires binary wheels;
 if none are available, it stops instead of building OpenCV from source.
-
-### Upgrading an existing Pi installation
-
-Run the root `bash install.sh` after updating the project. It copies legacy root
-`appsettings.py`, `client_secret*.json`, `faces/`, and `models/` into `server/`
-without overwriting different destination files, and updates both systemd services
-to use `server/` as their working directory. The existing root `.venv-server/`
-is reused because virtual environments should not be moved.
-
-Original root files remain as a fallback; once services are verified, use only
-`server/appsettings.py` and `server/faces/`. If you configured a custom relative
-OAuth credential filename outside `client_secret*.json`, copy that file into the
-same relative location under `server/` before installing. Absolute paths still work.
 
 ## Manual server setup
 
@@ -96,11 +96,9 @@ Edit `server/appsettings.py` and set the following values:
 
 | Setting | Purpose |
 | --- | --- |
-| `GOOGLE_CLIENT_SECRETS_FILE` | Google web OAuth credentials; defaults to `client_secret.json` beside `server.py`. |
-| `ALLOWED_EMAILS` | List of Google email addresses allowed to manage the library; empty denies everyone. |
 | `API_KEY` | Shared client credential for recognition **and enrollment**. |
 | `SECRET_KEY` | Private random key for signing browser sessions. |
-| `COOKIE_SECURE` | Set to `True` when serving over HTTPS; keep `False` for local HTTP. |
+| `ROBOT_HOST` | MaxiBot address for the `/maxibot` page; defaults to `192.168.1.110`. |
 
 Use separate values for the API key and session key. Generate random
 values as needed with:
@@ -115,49 +113,19 @@ Start the server:
 python server/server.py
 ```
 
-Open `http://localhost:8040` on the server, or `http://<pi-address>:8040` from
-another computer. The server listens on all interfaces on port 8040. Restart it
-after changing settings. Use HTTPS when accessing remotely.
-
-## Google login setup
-
-Copy your Google **Web application** OAuth `client_secret.json` directly into the
-`server/` folder on the Pi. Set these values in its existing `server/appsettings.py`:
-
-```python
-ALLOWED_EMAILS = ["you@example.com"]
-GOOGLE_CLIENT_SECRETS_FILE = "client_secret.json"
-COOKIE_SECURE = True
-```
-
-The callback URL is resolved at runtime as `https://<request-host>/oauth2callback`,
-like the printer server. Add that exact URL to the client's
-**Authorized redirect URIs** in Google Cloud. A client shared with the printer
-server needs this additional redirect URI. Configure the Google consent screen
-and test users if the OAuth application is in testing mode. For local development,
-`http://localhost:8040/oauth2callback` can be used with `COOKIE_SECURE = False`.
-For access to the Pi from other computers, serve it through an HTTPS reverse proxy
-that preserves the original Host header. Localhost and 127.0.0.1 callbacks use HTTP.
-`OAUTH_REDIRECT_URI` is no longer used and can be removed from existing settings.
-
-Run `bash install.sh` to install the new dependencies and restart the service.
-For subsequent credential or settings changes, restart `face-recognition.service`.
-Keep the credentials readable only by the service user (`chmod 600 server/client_secret.json`).
-Existing `API_KEY` and `SECRET_KEY` values are preserved; the old `PASSWORD` is
-unused and can be removed. Missing OAuth credentials leave the client API usable,
-but browser login remains unavailable until configured. Only verified Google
-emails in `ALLOWED_EMAILS` can access the library.
+Open `http://Gecko.local:8040`. The server listens on all interfaces on port
+8040. Restart it after changing settings.
 
 ## Browser face library
 
-Log in with an authorized Google account to manage the library:
+The browser UI has no login: anyone on the home LAN can open it. Do not expose
+ports 8040 and 8041 to the internet. The library page lets you:
 
 - See known people, reference-photo counts, and saved-image thumbnails.
 - Click a thumbnail to view a larger image in the right-hand preview panel.
   On narrow screens, the preview appears below the library and upload form.
 - Upload a photo containing exactly one face and enter the person's name.
 - Reuse a name to add another reference photo for that person.
-- Log out when finished. Saved images also require a browser login to view.
 
 Names must contain 1–32 letters, digits, underscores, or hyphens. Upload requests
 are limited to 10 MB. Newly enrolled faces are available immediately and persist
@@ -195,7 +163,7 @@ Copy `client/clientsettings.example.py` to `client/clientsettings.py` beside `cl
 then configure the full recognition URL and matching server API key:
 
 ```python
-SERVER = "http://<pi-address>:8040/recognize"
+SERVER = "http://Gecko.local:8040/recognize"
 API_KEY = "your-server-api-key"
 ```
 
@@ -212,7 +180,7 @@ python client/client.py
 | `CAMERA` | `0` | Webcam device index. |
 
 Environment variables override `client/clientsettings.py` when needed. The client does
-not need server `server/appsettings.py` or Google OAuth credentials. `client/clientsettings.py`
+not need server `server/appsettings.py`. `client/clientsettings.py`
 is ignored by Git to keep your API key private.
 
 ### Recognition and enrollment
@@ -240,8 +208,7 @@ and `POST /voice` with `{"voice": "<name>"}` (or `""` for the default) saves a
 choice in `server/voice.json` that overrides it. Both require `X-API-Key`.
 
 The `ready` message carries a `session` id; `POST /snapshot?session=<id>` with
-`X-API-Key` and a raw JPEG body (the robot's camera falls back to it; normally it
-sends `{"type":"snapshot"}` plus the JPEG over its `/robot/camera` link) runs face recognition
+`X-API-Key` and a raw JPEG body runs face recognition
 for that session, like a WebSocket `snapshot`. The result stays on the gateway:
 Gemini asks for it with the built-in `people_present` tool only when needed. Asked "who am I?",
 it says the recognized name or that it does not know.
@@ -250,15 +217,10 @@ Gemini speaks Serbian (Latin script) by default. When the user speaks English
 (or back to Serbian) it calls the built-in `set_language` tool; the gateway saves
 the last language in `server/language.json` and starts every new conversation in it.
 
-**Drive page:** `/drive` on the server UI (Google login) shows the robot camera
-and hold-to-drive buttons with a speed slider. The robot CAM keeps a persistent
-WebSocket to the gateway (`/robot/camera`, `X-API-Key`); the page connects to
-`/robot/drive` with a 60 s token signed with `API_KEY`. While a page is open the
-CAM pushes JPEG frames (about 10 fps) and the gateway relays them. Each held
-button sends a drive command every 100 ms; the CAM passes it to the S3 over UART
-as `drive <f|b|l|r> <pwm>`, a 500 ms motor pulse. Releasing the button sends
-`drive s` (stop now); if the connection is lost, the last pulse runs out. Nginx must route `/robot/` to port 8041
-with WebSocket upgrade headers.
+**MaxiBot page:** `/maxibot` shows the robot's MJPEG stream
+(`http://<ROBOT_HOST>:81/stream`, loaded by the browser straight from the robot)
+and pan/tilt sliders. Head commands go through the server
+(`POST /maxibot/command`) to the robot's `GET /command?cmd=...` console.
 
 Each `server/commands/<name>.py` with a `DESCRIPTION` string and a `run()`
 function returning text becomes a Gemini tool named `<name>`. When a request
@@ -266,12 +228,10 @@ fits the description, Gemini calls it, the gateway runs `run()` (10 s limit), an
 Gemini speaks the result. Commands load at startup: restart
 `face-conversation.service` after adding one. `commands/time.py` is an example.
 `run()` may instead return a dict such as
-`{"say": "14:32", "face": 5, "text": "14:32", "seconds": 10}`: Gemini speaks
-`say`, and the robot shows face `face` (0–15) with `text` as a footer line, or
-`text` full screen without a face. `clock` instead shows big time text (as
+`{"say": "14:32", "text": "14:32", "seconds": 10}`: Gemini speaks
+`say`, and the robot shows `text`. `clock` instead shows big time text (as
 `commands/time.py` does). All display fields are optional; the display stays
 until the session ends, or exactly `seconds` (up to 600), then the normal screen returns.
-`"sleep": true` puts the robot to sleep after Gemini's reply (`commands/sleep.py`).
 
 ## HTTP API
 
@@ -284,7 +244,7 @@ Clients authenticate with the `X-API-Key` header for both endpoints.
 
 Unrecognized faces have name `unknown` and a null score. Bounding boxes contain
 `[x, y, width, height]`. Errors return an `error` message with an HTTP error status.
-Browser enrollment instead uses a login session and the `csrf_token` form field.
+Browser enrollment instead uses the page's `csrf_token` form field.
 
 ## Local files and checks
 
@@ -301,5 +261,5 @@ python -m unittest discover -s tests -v
 
 The checks require server dependencies and model files. They use synthetic images
 and mocked face detections; they do not validate physical webcam interaction or
-recognition accuracy on the Pi. Tests are local and are not included in new Git
+recognition accuracy. Tests are local and are not included in new Git
 checkouts.

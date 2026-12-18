@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install in place on 64-bit Raspberry Pi OS. Run as your normal Pi user.
+# Install in place on 64-bit Debian/Ubuntu (arm64). Run as your normal user.
 set -Eeuo pipefail
 trap 'echo "Installation failed at line $LINENO. Fix the error above and rerun install.sh." >&2' ERR
 
@@ -10,13 +10,13 @@ SERVICE_USER=${SUDO_USER:-$(id -un)}
 VENV_DIR="$PROJECT_DIR/.venv-server"
 
 fail() { echo "Error: $*" >&2; exit 1; }
-[[ "$SERVICE_USER" != root ]] || fail "Run bash install.sh as your normal Pi user (with sudo access), not from a root login."
+[[ "$SERVICE_USER" != root ]] || fail "Run bash install.sh as your normal user (with sudo access), not from a root login."
 [[ "$SERVICE_USER" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || fail "Unsupported service user: $SERVICE_USER"
 # Keep systemd paths unambiguous, including its percent and dollar expansion.
 [[ "$APP_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "Place the project in a path containing only letters, digits, /, _, . and -."
-command -v apt-get >/dev/null || fail "This installer requires Raspberry Pi OS / Debian."
+command -v apt-get >/dev/null || fail "This installer requires Debian or Ubuntu."
 [[ -d /run/systemd/system ]] || fail "This installer requires a running systemd system."
-[[ $(dpkg --print-architecture) == arm64 ]] || fail "Use 64-bit Raspberry Pi OS (arm64) for this installer."
+[[ $(dpkg --print-architecture) == arm64 ]] || fail "This installer supports only arm64 (64-bit ARM)."
 [[ -f "$APP_DIR/server.py" && -f "$APP_DIR/requirements.txt" ]] || fail "Project files are missing."
 
 as_root() {
@@ -35,7 +35,7 @@ as_root apt-get install -y python3 python3-venv python3-pip curl ca-certificates
 echo "Installing server Python packages..."
 as_user python3 -m venv "$VENV_DIR"
 as_user "$VENV_DIR/bin/python" -m pip install --upgrade pip
-# Avoid an accidental multi-hour OpenCV source build on the Pi.
+# Avoid an accidental multi-hour OpenCV source build.
 as_user "$VENV_DIR/bin/python" -m pip install --only-binary=:all: -r "$APP_DIR/requirements.txt"
 echo "Migrating legacy settings, OAuth credentials, photos, and models..."
 as_user "$VENV_DIR/bin/python" "$APP_DIR/migrate.py"
@@ -63,9 +63,6 @@ if not path.exists():
     content = ('"""Local server credentials. Keep private."""\n'
                f'API_KEY = "{secrets.token_urlsafe(32)}"\n'
                f'SECRET_KEY = "{secrets.token_urlsafe(48)}"\n'
-               'COOKIE_SECURE = False\n'
-               'GOOGLE_CLIENT_SECRETS_FILE = "client_secret.json"\n'
-               'ALLOWED_EMAILS = []\n'
                'GEMINI_API_KEY = ""\n'
                'GEMINI_MODEL = "gemini-3.1-flash-live-preview"\n')
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -85,7 +82,7 @@ import conversation
 conversation.create_app()
 import server
 with server.app.test_client() as client:
-    assert client.get('/login').status_code == 200, 'Login page check failed'
+    assert client.get('/').status_code == 200, 'Face library page check failed'
 print('Application startup check passed.')
 PY
 
@@ -149,7 +146,7 @@ echo "Waiting for the server to respond..."
 READY=false
 for ((attempt = 0; attempt < 60; attempt++)); do
     if as_root systemctl is-active --quiet "$SERVICE_NAME" && \
-        curl --fail --silent --max-time 2 http://127.0.0.1:8040/login >/dev/null; then
+        curl --fail --silent --max-time 2 http://127.0.0.1:8040/ >/dev/null; then
         READY=true
         break
     fi
@@ -179,8 +176,6 @@ else:
 PY_CHECK_GATEWAY
 
 echo "Installed and started $SERVICE_NAME; it will start automatically on boot."
-echo "Copy client_secret.json into $APP_DIR and configure ALLOWED_EMAILS in appsettings.py."
-echo "Restart $SERVICE_NAME after configuring Google login. See README.md for HTTPS setup."
 echo "Logs: sudo journalctl -u $SERVICE_NAME -f"
 echo "Restart: sudo systemctl restart $SERVICE_NAME"
 echo "Keep this project at $APP_DIR: the service runs from this directory."

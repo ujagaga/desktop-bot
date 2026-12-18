@@ -1,11 +1,8 @@
 """Gateway integration checks against local fake Gemini and recognition servers."""
 import asyncio
 import base64
-import hashlib
-import hmac
 import os
 import tempfile
-import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -55,7 +52,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         with open(os.path.join(self.voice_dir.name, 'hello.py'), 'w') as f:
             f.write("DESCRIPTION = 'Greeting'\ndef run():\n    return 'Hi there'\n")
         with open(os.path.join(self.voice_dir.name, 'show.py'), 'w') as f:
-            f.write("DESCRIPTION = 'Shows'\ndef run():\n    return {'say': '14:32', 'clock': '14:32', 'seconds': 5, 'sleep': True}\n")
+            f.write("DESCRIPTION = 'Shows'\ndef run():\n    return {'say': '14:32', 'clock': '14:32', 'seconds': 5}\n")
         with open(os.path.join(self.voice_dir.name, 'broken.py'), 'w') as f:
             f.write("DESCRIPTION = 'Fails'\ndef run():\n    raise OSError('secret')\n")
         self.app = conversation.create_app(self.config, str(self.fake.make_url('/live')), self.voice_file,
@@ -150,7 +147,6 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             {'id': '3', 'name': 'nope', 'response': {'error': 'Unknown command.'}}])
         await self.provider.send_json({'toolCall': {'functionCalls': [{'id': '4', 'name': 'show'}]}})
         self.assertEqual(await ws.receive_json(timeout=2), {'type': 'display', 'clock': '14:32', 'seconds': 5})
-        self.assertEqual(await ws.receive_json(timeout=2), {'type': 'sleep'})
         responses = (await asyncio.wait_for(self.messages.get(), 2))['toolResponse']['functionResponses']
         self.assertEqual(responses[0]['response'], {'result': '14:32'})
         await ws.close()
@@ -191,42 +187,6 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await ws.close()
         await asyncio.sleep(0.1)
         self.assertEqual(self.app[conversation.SNAPSHOT_TARGETS], {})
-
-    async def test_drive_relay(self):
-        def token(expiry):
-            signature = hmac.new(b'device-secret', f'drive:{expiry}'.encode(), hashlib.sha256).hexdigest()
-            return f'{expiry}.{signature}'
-        for bad in ['', token(int(time.time()) - 1), token(int(time.time()) + 60)[:-1] + 'x']:
-            response = await self.client.get('/robot/drive', params={'token': bad})
-            self.assertEqual(response.status, 401)
-        self.assertEqual((await self.client.get('/robot/camera')).status, 401)
-        camera = await self.client.ws_connect('/robot/camera', headers=self.headers)
-        self.assertEqual(await camera.receive_json(timeout=2), {'type': 'stream', 'on': False})
-        viewer = await self.client.ws_connect('/robot/drive', params={'token': token(int(time.time()) + 60)})
-        self.assertEqual(await viewer.receive_json(timeout=2), {'type': 'status', 'camera': True})
-        self.assertEqual(await camera.receive_json(timeout=2), {'type': 'stream', 'on': True})
-        await camera.send_bytes(b'jpeg')
-        self.assertEqual((await viewer.receive(timeout=2)).data, b'jpeg')
-        for bad in ['{"dir":"x","speed":50}', '{"dir":"f","speed":101}', '{"dir":"f","speed":true}', 'nope']:
-            await viewer.send_str(bad)
-        await viewer.send_json({'dir': 'l', 'speed': 60})
-        self.assertEqual(await camera.receive_json(timeout=2), {'type': 'drive', 'dir': 'l', 'speed': 60})
-        await viewer.send_json({'dir': 's', 'speed': 0})
-        self.assertEqual(await camera.receive_json(timeout=2), {'type': 'drive', 'dir': 's', 'speed': 0})
-        await viewer.close()
-        self.assertEqual(await camera.receive_json(timeout=2), {'type': 'stream', 'on': False})
-        await camera.close()
-
-    async def test_snapshot_over_camera_link(self):
-        ws = await self.client.ws_connect('/conversation', headers=self.headers)
-        session = (await ws.receive_json(timeout=2))['session']
-        camera = await self.client.ws_connect('/robot/camera', headers=self.headers)
-        await camera.receive_json(timeout=2)
-        await camera.send_json({'type': 'snapshot', 'session': session})
-        await camera.send_bytes(b'jpeg')
-        self.assertEqual((await ws.receive_json(timeout=2))['names'], ['Alice'])
-        await camera.close()
-        await ws.close()
 
     async def test_invalid_messages_capacity_and_stop(self):
         ws = await self.connect()
