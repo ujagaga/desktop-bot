@@ -126,22 +126,15 @@ static void stop_ap(void)
     ESP_LOGI(TAG, "setup hotspot off");
 }
 
-static void get_ip(char *out, size_t len);
-
 static void show_status(void)
 {
-    char l1[48], l2[48], l3[48];
+    char l1[48], l2[48];
     if (s_ap_mode) {
         snprintf(l1, sizeof(l1), "AP: %s", (char *)s_ap_cfg.ap.ssid);
         snprintf(l2, sizeof(l2), "Pass: %s", AP_PASSWORD[0] ? AP_PASSWORD : "none");
         lcd_text(s_ap_forced ? "Hotspot" : "Wi-Fi setup", l1, l2, "http://192.168.4.1");
     } else if (s_connected) {
-        char ip[20];
-        get_ip(ip, sizeof(ip));
-        snprintf(l1, sizeof(l1), "Wi-Fi: %s", (char *)s_sta_cfg.sta.ssid);
-        snprintf(l2, sizeof(l2), "IP: %s", ip);
-        snprintf(l3, sizeof(l3), "http://%s.local", s_hostname);
-        lcd_text("Connected", l1, l2, l3);
+        lcd_wave(NULL, 0);  /* idle: a flat line, the voice waveform at rest */
     } else {
         lcd_text("Connecting to", (char *)s_sta_cfg.sta.ssid, NULL, NULL);
     }

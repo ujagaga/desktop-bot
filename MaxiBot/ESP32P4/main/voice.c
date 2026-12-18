@@ -39,6 +39,8 @@
 #define ECHO_TAIL_MS       300
 #define CHIME_AMPLITUDE    3000.0f                  /* about -21 dBFS */
 #define ERROR_SCREEN_MS    2000
+#define WAVE_SAMPLES       1024                     /* 64 ms of reply on screen */
+#define WAVE_FRAME_MS      50
 #define MAX_DISPLAY_S      600
 #define NVS_NAMESPACE      "voice"
 
@@ -104,9 +106,17 @@ static void queue_chime(void)
     }
 }
 
+/* The waveform shows unless gateway data or an error is on screen. */
+static bool screen_free(void)
+{
+    return !s_display_held && !s_error_ms;
+}
+
 static void play_task(void *arg)
 {
     static int16_t samples[256];
+    static int16_t wave[WAVE_SAMPLES];  /* the last samples played, oldest first */
+    int64_t wave_ms = 0;
     size_t carry = 0;  /* a frame can end on an odd byte */
     bool amp_on = false;
     while (true) {
@@ -120,6 +130,13 @@ static void play_task(void *arg)
             }
             bytes += carry;
             audio_play(samples, bytes / 2);
+            int n = bytes / 2;
+            memmove(wave, wave + n, (WAVE_SAMPLES - n) * sizeof(int16_t));
+            memcpy(wave + WAVE_SAMPLES - n, samples, n * sizeof(int16_t));
+            if (now_ms() - wave_ms >= WAVE_FRAME_MS && screen_free()) {
+                wave_ms = now_ms();
+                lcd_wave(wave, WAVE_SAMPLES);
+            }
             carry = bytes % 2;
             if (carry) {
                 ((uint8_t *)samples)[0] = ((uint8_t *)samples)[bytes - 1];
@@ -128,6 +145,10 @@ static void play_task(void *arg)
         } else if (amp_on && now_ms() - s_last_play_ms > ECHO_TAIL_MS) {
             audio_amp(false);
             amp_on = false;
+            memset(wave, 0, sizeof(wave));
+            if (screen_free()) {
+                lcd_wave(NULL, 0);
+            }
         }
     }
 }
@@ -266,7 +287,7 @@ static void start_session(void)
     }
     esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY, on_event, NULL);
     s_state = CONNECTING;
-    lcd_text("Listening...", NULL, NULL, NULL);
+    lcd_wave(NULL, 0);
     wake_word_set_capture(s_mic);
     if (esp_websocket_client_start(s_client) != ESP_OK) {
         end_session("connect failed");

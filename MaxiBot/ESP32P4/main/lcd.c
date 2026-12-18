@@ -3,6 +3,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <sys/param.h>
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
@@ -23,6 +24,8 @@
 #define COLOR_BG      SWAP(LCD_COLOR_BG)
 #define COLOR_TEXT    SWAP(LCD_COLOR_TEXT)
 #define COLOR_ACCENT  SWAP(LCD_COLOR_ACCENT)
+/* A sample this loud reaches the top or bottom edge. */
+#define WAVE_FULL_SCALE 16384
 
 static esp_lcd_panel_handle_t s_panel;
 static uint16_t *s_frame;
@@ -194,6 +197,32 @@ void lcd_text(const char *l0, const char *l1, const char *l2, const char *l3)
     for (int row = 0; row < 4; row++) {
         if (lines[row] != NULL) {
             draw_line(row, lines[row], row == 0 ? COLOR_ACCENT : COLOR_TEXT);
+        }
+    }
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, s_frame));
+    xSemaphoreGive(s_lock);
+}
+
+void lcd_wave(const int16_t *samples, int n)
+{
+    const int mid = (LCD_PAD_TOP + LCD_H) / 2, half = (LCD_H - LCD_PAD_TOP) / 2;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    xSemaphoreTake(s_frame_free, portMAX_DELAY);
+    for (int i = 0; i < LCD_W * LCD_H; i++) {
+        s_frame[i] = COLOR_BG;
+    }
+    /* Each column spans its share of the samples, from their lowest to their
+     * highest, and is at least 2 px tall so silence is a solid line. */
+    for (int x = 0; x < LCD_W; x++) {
+        int lo = 0, hi = 0;
+        for (int i = x * n / LCD_W; i < (x + 1) * n / LCD_W; i++) {
+            lo = MIN(lo, samples[i]);
+            hi = MAX(hi, samples[i]);
+        }
+        int top = MAX(LCD_PAD_TOP, mid - 1 - hi * half / WAVE_FULL_SCALE);
+        int bottom = MIN(LCD_H - 1, mid - lo * half / WAVE_FULL_SCALE);
+        for (int y = top; y <= bottom; y++) {
+            s_frame[y * LCD_W + x] = COLOR_ACCENT;
         }
     }
     ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, s_frame));
