@@ -7,6 +7,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
+import cv2
 import numpy as np
 
 from aiohttp import web, WSMsgType
@@ -37,12 +38,13 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             return ws
         async def recognize(request):
             self.assertEqual(request.headers['X-API-Key'], 'device-secret')
-            self.assertEqual(await request.read(), b'jpeg')
+            self.assertEqual(await request.read(), self.frame)
             return web.json_response({'names': ['Alice'], 'faces': self.faces.pop(0) if self.faces else [{'name': 'Alice'}]})
         self.robot_commands = []
         self.faces = []
+        self.frame = b'jpeg'
         async def jpg(request):
-            return web.Response(body=b'jpeg', content_type='image/jpeg')
+            return web.Response(body=self.frame, content_type='image/jpeg')
         async def command(request):
             self.robot_commands.append(request.query['cmd'])
             return web.Response(text='HEAD pan 90.0 tilt 90.0 (target 90.0 90.0)')
@@ -196,6 +198,15 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         async with aiohttp.ClientSession() as http:
             await conversation.aim_at_face(http, config)
         self.assertEqual(self.robot_commands, ['head', 'head 98 96'])
+
+    async def test_dark_frame_lights_ir_while_aiming(self):
+        self.frame = cv2.imencode('.jpg', np.zeros((80, 80), np.uint8))[1].tobytes()
+        config = dict(self.config, robot_url=str(self.fake.make_url('')).rstrip('/'))
+        conversation.AIM_SETTLE_S, settle = 0, conversation.AIM_SETTLE_S
+        self.addCleanup(setattr, conversation, 'AIM_SETTLE_S', settle)
+        async with aiohttp.ClientSession() as http:
+            await conversation.aim_at_face(http, config)
+        self.assertEqual(self.robot_commands, ['irled on', 'irled off'])
 
     async def test_snapshot_is_recognized_locally(self):
         ws = await self.connect()

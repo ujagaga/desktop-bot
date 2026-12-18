@@ -16,6 +16,7 @@ from hmac import compare_digest
 
 import aiohttp
 from aiohttp import web
+import cv2
 import numpy as np
 import appsettings
 
@@ -45,6 +46,8 @@ PX_PER_DEGREE = 16
 AIM_TRIES = 3
 AIM_TOLERANCE_PX = 48
 AIM_SETTLE_S = 0.6
+# Mean gray level (0-255) below which the IR LEDs light the frame while aiming.
+DARK_LEVEL = 60
 
 
 def settings():
@@ -196,7 +199,8 @@ async def observe(jpeg, device, seen, http, config):
 
 async def aim_at_face(http, config):
     """After the wake word's sound turn, center the head on the largest face, pan and tilt.
-    The sound direction often overshoots and gives no tilt; with no face the head stays."""
+    The sound direction often overshoots and gives no tilt; with no face the head stays.
+    A dark frame turns the IR LEDs on until aiming ends."""
     robot = config.get('robot_url')
     if not robot:
         return
@@ -206,11 +210,17 @@ async def aim_at_face(http, config):
         async with http.get(robot + '/command', params={'cmd': text}, timeout=timeout) as response:
             return await response.text()
 
+    lit = False
     try:
         for _ in range(AIM_TRIES):
             await asyncio.sleep(AIM_SETTLE_S)  # let the head stop before taking a frame
             async with http.get(robot + '/jpg', timeout=timeout) as response:
                 jpeg = await response.read()
+            gray = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_8)
+            if not lit and gray is not None and gray.mean() < DARK_LEVEL:
+                await command('irled on')
+                lit = True
+                continue
             async with http.post(config['recognize_url'], data=jpeg, timeout=timeout,
                 headers={'X-API-Key': config['api_key'], 'Content-Type': 'image/jpeg'}) as response:
                 faces = (await response.json()).get('faces', [])
@@ -226,6 +236,12 @@ async def aim_at_face(http, config):
             await command(f'head {float(head[1]) + dx / PX_PER_DEGREE:.0f} {float(head[2]) - dy / PX_PER_DEGREE:.0f}')
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError) as error:
         logger.warning('Face aim failed: %s', type(error).__name__)
+    finally:
+        if lit:
+            try:
+                await command('irled off')
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                logger.warning('IR LEDs left on')
 
 
 async def device_messages(device, upstream, http, config, seen):
