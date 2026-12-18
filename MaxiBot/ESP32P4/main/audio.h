@@ -30,5 +30,5 @@ void audio_play(const int16_t *samples, size_t count);
 void audio_register_command(void);
 
 /* Registers GET /audio.wav?s=<1-10>: records and returns a 16-bit WAV with
- * four channels, mic1-mic4. */
+ * four channels, mic1-mic4. With raw=1 (s up to 40): unscaled 32-bit samples. */
 void audio_register_http(httpd_handle_t server);

@@ -29,6 +29,8 @@
 #define MICS           4
 #define CHUNK_FRAMES   256
 #define MAX_SECONDS    10
+/* raw=1: unscaled 32-bit samples (no clipping), for offline analysis. */
+#define RAW_MAX_SECONDS 40
 /* 32-bit mic sample to 16-bit WAV: >> 12 gives 16x gain for speech level. */
 #define WAV_SHIFT      12
 /* Alignment: frames compared, largest offset searched, frames dropped after
@@ -447,13 +449,16 @@ static void put_le(uint8_t *p, uint32_t v, int bytes)
 static esp_err_t wav_handler(httpd_req_t *req)
 {
     int seconds = 2;
-    char query[16], value[4];
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
-        httpd_query_key_value(query, "s", value, sizeof(value)) == ESP_OK) {
-        seconds = atoi(value);
+    bool raw = false;
+    char query[32], value[4];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "s", value, sizeof(value)) == ESP_OK) {
+            seconds = atoi(value);
+        }
+        raw = httpd_query_key_value(query, "raw", value, sizeof(value)) == ESP_OK && strcmp(value, "1") == 0;
     }
-    if (seconds < 1 || seconds > MAX_SECONDS) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "s must be 1-10");
+    if (seconds < 1 || seconds > (raw ? RAW_MAX_SECONDS : MAX_SECONDS)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "s must be 1-10 (1-40 with raw=1)");
     }
     const size_t frames = AUDIO_RATE * seconds;
     int32_t *buf = heap_caps_malloc(frames * MICS * sizeof(int32_t), MALLOC_CAP_SPIRAM);
@@ -472,11 +477,12 @@ static esp_err_t wav_handler(httpd_req_t *req)
     /* Convert in place to 16-bit, one channel per mic; the output never
      * outruns the input. */
     int16_t *pcm = (int16_t *)buf;
-    for (size_t i = 0; i < frames * MICS; i++) {
+    const int bytes = raw ? 4 : 2;
+    for (size_t i = 0; i < frames * MICS && !raw; i++) {
         int32_t v = buf[i] >> WAV_SHIFT;
         pcm[i] = v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v;
     }
-    uint32_t data_bytes = frames * MICS * sizeof(int16_t);
+    uint32_t data_bytes = frames * MICS * bytes;
     uint8_t header[44];
     memcpy(header, "RIFF", 4);
     put_le(header + 4, 36 + data_bytes, 4);
@@ -485,9 +491,9 @@ static esp_err_t wav_handler(httpd_req_t *req)
     put_le(header + 20, 1, 2);                    /* PCM */
     put_le(header + 22, MICS, 2);                 /* channels */
     put_le(header + 24, AUDIO_RATE, 4);
-    put_le(header + 28, AUDIO_RATE * MICS * 2, 4); /* byte rate */
-    put_le(header + 32, MICS * 2, 2);             /* block align */
-    put_le(header + 34, 16, 2);                   /* bits per sample */
+    put_le(header + 28, AUDIO_RATE * MICS * bytes, 4); /* byte rate */
+    put_le(header + 32, MICS * bytes, 2);             /* block align */
+    put_le(header + 34, bytes * 8, 2);                /* bits per sample */
     memcpy(header + 36, "data", 4);
     put_le(header + 40, data_bytes, 4);
 
