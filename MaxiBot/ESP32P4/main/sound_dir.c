@@ -31,8 +31,12 @@
 #define BINS       (K_MAX - K_MIN + 1)
 #define MAX_LAG    6.0f                      /* samples; 8.5 cm diagonal is 4 */
 #define LAG_STEP   0.05f
-/* Windows within this factor of the loudest one take part (-10 dB). */
-#define LOUD_RATIO 0.1f
+/* Windows whose speech-band energy is within this factor of the loudest
+ * take part (-6 dB); the loudest must be this many times the median
+ * (+6 dB) or there was no clear sound. Band energy, because the mics also
+ * pick up a slow pressure swing (~3 Hz) far louder than speech. */
+#define LOUD_RATIO 0.25f
+#define CLEAR_RATIO 4.0f
 #define SOUND_SPEED 343.0f
 
 static const char *TAG = "sound_dir";
@@ -45,7 +49,7 @@ static float s_gre[PAIRS][BINS], s_gim[PAIRS][BINS];
 static float s_window[N];
 static float s_energy[AUDIO_HISTORY_FRAMES / HOP];
 /* Last estimate, for the `dir` command. */
-static float s_tau[PAIRS], s_peak[PAIRS], s_side_cm;
+static float s_tau[PAIRS], s_peak[PAIRS], s_side_cm, s_clear;
 static int s_windows;
 
 /* In-place radix-2 complex FFT. */
@@ -98,13 +102,34 @@ bool sound_dir_estimate(float *azimuth_deg)
     const int windows = (AUDIO_HISTORY_FRAMES - N) / HOP + 1;
     float loudest = 0;
     for (int w = 0; w < windows; w++) {
-        float e = 0;
         for (int i = 0; i < N; i++) {
-            float v = sample(w * HOP + i, 0) + sample(w * HOP + i, 1) + sample(w * HOP + i, 2) + sample(w * HOP + i, 3);
-            e += v * v;
+            s_re[0][i] = (sample(w * HOP + i, 0) + sample(w * HOP + i, 1) + sample(w * HOP + i, 2) +
+                          sample(w * HOP + i, 3)) * s_window[i];
+            s_im[0][i] = 0;
+        }
+        fft(s_re[0], s_im[0]);
+        float e = 0;
+        for (int k = K_MIN; k <= K_MAX; k++) {
+            e += s_re[0][k] * s_re[0][k] + s_im[0][k] * s_im[0][k];
         }
         s_energy[w] = e;
         loudest = fmaxf(loudest, e);
+    }
+    /* Median by counting: the energy with half the windows below it. */
+    float median = 0;
+    for (int w = 0; w < windows; w++) {
+        int below = 0;
+        for (int v = 0; v < windows; v++) {
+            below += s_energy[v] < s_energy[w];
+        }
+        if (below == windows / 2) {
+            median = s_energy[w];
+        }
+    }
+    s_clear = median > 0 ? 10 * log10f(loudest / median) : 0;
+    if (loudest < median * CLEAR_RATIO) {
+        s_windows = 0;
+        return false;
     }
 
     memset(s_gre, 0, sizeof(s_gre));
@@ -180,7 +205,7 @@ void sound_dir_turn_head(void)
 {
     float azimuth;
     if (!sound_dir_estimate(&azimuth)) {
-        ESP_LOGW(TAG, "no clear direction");
+        ESP_LOGW(TAG, "no clear direction (%.1f dB)", s_clear);
         return;
     }
     float pan = head_pan() + HEAD_PAN_LEFT * azimuth;
@@ -198,10 +223,11 @@ static int cmd_dir(int argc, char **argv)
     vTaskDelay(pdMS_TO_TICKS(AUDIO_HISTORY_FRAMES * 1000 / AUDIO_RATE));
     float azimuth;
     if (!sound_dir_estimate(&azimuth)) {
-        cmd_printf("DIR no clear sound\n");
+        cmd_printf("DIR no clear sound (loudest %.1f dB over median)\n", s_clear);
         return 1;
     }
-    cmd_printf("DIR azimuth %.0f deg (0 front, + left) windows %d side %.1f cm\n", azimuth, s_windows, s_side_cm);
+    cmd_printf("DIR azimuth %.0f deg (0 front, + left) windows %d side %.1f cm, loudest %.1f dB over median\n",
+               azimuth, s_windows, s_side_cm, s_clear);
     for (int p = 0; p < PAIRS; p++) {
         cmd_printf("  mic%d-mic%d lag %+.2f samples, coherence %.2f\n", PAIR[p][0] + 1, PAIR[p][1] + 1, s_tau[p], s_peak[p]);
     }
