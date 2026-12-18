@@ -217,7 +217,11 @@ static void handle_text(const char *data, int len)
         const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(doc, "text"));
         const cJSON *seconds = cJSON_GetObjectItem(doc, "seconds");
         if (clock || text) {
-            lcd_text(clock ? clock : text, clock ? text : NULL, NULL, NULL);
+            if (clock) {
+                lcd_big(clock);
+            } else {
+                lcd_text(text, NULL, NULL, NULL);
+            }
             s_display_held = true;
             s_display_start_ms = now_ms();
             s_display_hold_ms = cJSON_IsNumber(seconds) ? MIN(MAX((int)seconds->valuedouble, 0), MAX_DISPLAY_S) * 1000 : 0;

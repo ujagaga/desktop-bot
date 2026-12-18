@@ -33,6 +33,7 @@ static esp_lcd_panel_handle_t s_panel;
 static uint16_t *s_frame;
 static SemaphoreHandle_t s_frame_free;
 static SemaphoreHandle_t s_lock;
+static volatile bool s_lamp;  /* the screen is a night lamp: no other drawing */
 
 static bool on_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *edata, void *ctx)
 {
@@ -155,6 +156,39 @@ static int cmd_bl(int argc, char **argv)
     return 0;
 }
 
+void lcd_lamp(bool on)
+{
+    if (on) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        xSemaphoreTake(s_frame_free, portMAX_DELAY);
+        for (int i = 0; i < LCD_W * LCD_H; i++) {
+            s_frame[i] = 0xFFFF;  /* white */
+        }
+        ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, s_frame));
+        s_lamp = true;
+        xSemaphoreGive(s_lock);
+        /* Full brightness without touching the saved setting. */
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, 1023);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2);
+    } else if (s_lamp) {
+        s_lamp = false;
+        lcd_backlight(s_backlight);
+        lcd_wave(0);
+    }
+}
+
+static int cmd_lamp(int argc, char **argv)
+{
+    if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        lcd_lamp(strcmp(argv[1], "on") == 0);
+    } else if (argc != 1) {
+        cmd_printf("ERR lamp [on|off]\n");
+        return 1;
+    }
+    cmd_printf("LAMP %s\n", s_lamp ? "on" : "off");
+    return 0;
+}
+
 void lcd_register_command(void)
 {
     const esp_console_cmd_t cmd = {
@@ -163,6 +197,12 @@ void lcd_register_command(void)
         .func = cmd_bl,
     };
     cmd_register(&cmd);
+    const esp_console_cmd_t lamp = {
+        .command = "lamp",
+        .help = "lamp | lamp on|off   night lamp: white screen at full backlight",
+        .func = cmd_lamp,
+    };
+    cmd_register(&lamp);
 }
 
 _Static_assert(4 * FONT_H <= LCD_H - LCD_PAD_TOP - LCD_PAD_BOTTOM, "4 text lines must fit");
@@ -191,6 +231,10 @@ void lcd_text(const char *l0, const char *l1, const char *l2, const char *l3)
 {
     const char *lines[] = { l0, l1, l2, l3 };
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_lamp) {
+        xSemaphoreGive(s_lock);
+        return;
+    }
     /* Wait until the previous frame has been sent out of the buffer. */
     xSemaphoreTake(s_frame_free, portMAX_DELAY);
     for (int i = 0; i < LCD_W * LCD_H; i++) {
@@ -212,6 +256,10 @@ void lcd_wave(int level)
     const float height = half * fminf(1.0f, (float)level / WAVE_FULL_SCALE);
     phase += 0.6f;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_lamp) {
+        xSemaphoreGive(s_lock);
+        return;
+    }
     xSemaphoreTake(s_frame_free, portMAX_DELAY);
     for (int i = 0; i < LCD_W * LCD_H; i++) {
         s_frame[i] = COLOR_BG;
@@ -229,6 +277,38 @@ void lcd_wave(int level)
             }
         }
         prev = y;
+    }
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, s_frame));
+    xSemaphoreGive(s_lock);
+}
+
+void lcd_big(const char *text)
+{
+    const int area_w = LCD_W - LCD_PAD_LEFT - LCD_PAD_RIGHT, area_h = LCD_H - LCD_PAD_TOP - LCD_PAD_BOTTOM;
+    int len = MAX(1, (int)strlen(text));
+    int scale = MAX(1, MIN(area_w / (len * FONT_W), area_h / FONT_H));
+    int left = LCD_PAD_LEFT + (area_w - len * FONT_W * scale) / 2;
+    int top = LCD_PAD_TOP + (area_h - FONT_H * scale) / 2;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_lamp) {
+        xSemaphoreGive(s_lock);
+        return;
+    }
+    xSemaphoreTake(s_frame_free, portMAX_DELAY);
+    for (int i = 0; i < LCD_W * LCD_H; i++) {
+        s_frame[i] = COLOR_BG;
+    }
+    for (int i = 0; text[i] != 0; i++) {
+        unsigned char c = text[i];
+        const uint16_t *glyph = FONT[(c < 32 || c > 126 ? '?' : c) - 32];
+        for (int y = 0; y < FONT_H * scale; y++) {
+            for (int x = 0; x < FONT_W * scale; x++) {
+                int px = left + i * FONT_W * scale + x;
+                if (px >= 0 && px < LCD_W && (glyph[y / scale] & (1 << (FONT_W - 1 - x / scale)))) {
+                    s_frame[(top + y) * LCD_W + px] = COLOR_ACCENT;
+                }
+            }
+        }
     }
     ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, s_frame));
     xSemaphoreGive(s_lock);
