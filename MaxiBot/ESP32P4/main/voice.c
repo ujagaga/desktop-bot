@@ -361,6 +361,11 @@ void voice_init(void)
     xTaskCreate(voice_task, "voice", 4096, NULL, 4, NULL);
 }
 
+bool voice_played_within(int ms)
+{
+    return s_last_play_ms != 0 && now_ms() - s_last_play_ms < ms;
+}
+
 void voice_start(void)
 {
     if (s_play != NULL) {

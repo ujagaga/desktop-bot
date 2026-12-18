@@ -11,6 +11,7 @@
  * plane wave from direction (cos az, sin az).
  */
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -21,6 +22,7 @@
 #include "config.h"
 #include "head.h"
 #include "sound_dir.h"
+#include "voice.h"
 
 #define MICS       4
 #define PAIRS      6
@@ -38,6 +40,8 @@
 #define LOUD_RATIO 0.25f
 #define CLEAR_RATIO 4.0f
 #define SOUND_SPEED 343.0f
+/* The head does not move for a voice this close to straight ahead. */
+#define DEADBAND_DEG 15.0f
 
 static const char *TAG = "sound_dir";
 static const float POS[MICS][2] = { { 0.5f, -0.5f }, { 0.5f, 0.5f }, { -0.5f, 0.5f }, { -0.5f, -0.5f } };
@@ -51,6 +55,8 @@ static float s_energy[AUDIO_HISTORY_FRAMES / HOP];
 /* Last estimate, for the `dir` command. */
 static float s_tau[PAIRS], s_peak[PAIRS], s_side_cm, s_clear;
 static int s_windows;
+/* Last wake word: what was decided, for `dir last`. */
+static char s_last_wake[96] = "no wake word yet";
 
 /* In-place radix-2 complex FFT. */
 static void fft(float *re, float *im)
@@ -204,20 +210,32 @@ bool sound_dir_estimate(float *azimuth_deg)
 void sound_dir_turn_head(void)
 {
     float azimuth;
-    if (!sound_dir_estimate(&azimuth)) {
-        ESP_LOGW(TAG, "no clear direction (%.1f dB)", s_clear);
-        return;
+    /* The speaker is in the head: its sound in the history would point the
+     * head at the speaker, not at the person. */
+    if (voice_played_within(AUDIO_HISTORY_FRAMES * 1000 / AUDIO_RATE)) {
+        snprintf(s_last_wake, sizeof(s_last_wake), "skipped: speaker played in the last 1.5 s");
+    } else if (!sound_dir_estimate(&azimuth)) {
+        snprintf(s_last_wake, sizeof(s_last_wake), "no clear direction (loudest %.1f dB over median)", s_clear);
+    } else if (fabsf(azimuth) < DEADBAND_DEG) {
+        snprintf(s_last_wake, sizeof(s_last_wake), "azimuth %.0f deg: already facing, no move", azimuth);
+    } else {
+        float pan = head_pan() + HEAD_PAN_LEFT * azimuth;
+        snprintf(s_last_wake, sizeof(s_last_wake), "azimuth %.0f deg, pan %.0f -> %.0f", azimuth, head_pan(),
+                 fminf(180, fmaxf(0, pan)));
+        head_set_pan(pan);
     }
-    float pan = head_pan() + HEAD_PAN_LEFT * azimuth;
-    ESP_LOGI(TAG, "voice at %.0f deg, pan %.0f", azimuth, pan);
-    head_set_pan(pan);
+    ESP_LOGI(TAG, "%s", s_last_wake);
 }
 
 static int cmd_dir(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "last") == 0) {
+        cmd_printf("DIR last wake word: %s\n", s_last_wake);
+        return 0;
+    }
     bool turn = argc == 2 && strcmp(argv[1], "turn") == 0;
     if (argc > 2 || (argc == 2 && !turn)) {
-        cmd_printf("ERR dir [turn]\n");
+        cmd_printf("ERR dir [turn | last]\n");
         return 1;
     }
     vTaskDelay(pdMS_TO_TICKS(AUDIO_HISTORY_FRAMES * 1000 / AUDIO_RATE));
@@ -243,7 +261,8 @@ void sound_dir_register_command(void)
 {
     const esp_console_cmd_t cmd = {
         .command = "dir",
-        .help = "dir [turn]   listen 1.5 s, print the sound direction; turn: point the head at it",
+        .help = "dir [turn]   listen 1.5 s, print the sound direction; turn: point the head at it\n"
+                "dir last   what the last wake word did with the head",
         .func = cmd_dir,
     };
     cmd_register(&cmd);
