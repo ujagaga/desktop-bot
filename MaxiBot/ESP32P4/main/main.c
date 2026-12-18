@@ -34,6 +34,7 @@
 #include "ota.h"
 #include "hwtest.h"
 #include "tof.h"
+#include "voice.h"
 #include "config.h"
 
 
@@ -166,6 +167,7 @@ void app_main(void)
     head_start();
     gyro_start();
     audio_start();
+    voice_init();
     wake_word_start();
     wifi_start();
 
@@ -281,5 +283,7 @@ void app_main(void)
     ota_register_command();
     hwtest_register_command();
     tof_register_command();
+    voice_register_command();
+    lcd_register_command();
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
 }

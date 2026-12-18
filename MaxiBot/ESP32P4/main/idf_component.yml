@@ -8,3 +8,9 @@ dependencies:
   espressif/mdns: '*'
   espressif/esp-tflite-micro: '*'
   rjrp44/vl53l5cx: '4.0.1'
+  espressif/esp_websocket_client: '^1.4'
+  espressif/cjson: '*'
+  # Kept at the tested versions; adding the two above re-solved them upward.
+  espressif/esp-nn: '1.5.0'
+  espressif/esp_sccb_intf: '1.0.0'
+  espressif/usb: '1.6.1'

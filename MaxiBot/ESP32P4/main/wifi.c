@@ -306,6 +306,16 @@ static esp_err_t set_hostname(const char *name)
     return ESP_OK;
 }
 
+bool wifi_connected(void)
+{
+    return s_connected;
+}
+
+void wifi_show_status(void)
+{
+    s_redraw = true;
+}
+
 static void get_ip(char *out, size_t len)
 {
     esp_netif_ip_info_t ip;

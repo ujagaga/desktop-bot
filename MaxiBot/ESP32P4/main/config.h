@@ -2,7 +2,7 @@
 
 /* Bump for every release; OTA installs a GitHub build only if this is higher.
  * Keep it a plain decimal integer: the robot parses this line from GitHub. */
-#define FIRMWARE_VERSION 6
+#define FIRMWARE_VERSION 7
 #define OTA_GITHUB_REPOSITORY "ujagaga/desktop-bot"
 #define OTA_GITHUB_BRANCH "main"
 #define OTA_FIRMWARE_DIRECTORY "MaxiBot/ESP32P4"
@@ -99,3 +99,7 @@
 #define AUDIO_RATE       16000
 /* Mic the wake word listens to: 1-4. */
 #define AUDIO_WAKE_MIC   3
+
+/* Gemini gateway for voice sessions; `voice url` overrides it (NVS). The
+ * API key is set only with `voice key` (never in the public firmware). */
+#define VOICE_DEFAULT_URL "ws://Gecko.local:8041/conversation"

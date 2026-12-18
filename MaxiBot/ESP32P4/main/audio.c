@@ -255,6 +255,26 @@ size_t audio_read(int32_t *samples, size_t count)
     return xStreamBufferReceive(s_wake, samples, count * sizeof(int32_t), pdMS_TO_TICKS(100)) / sizeof(int32_t);
 }
 
+void audio_amp(bool on)
+{
+    gpio_set_level(AUDIO_AMP_SD_PIN, on);
+}
+
+void audio_play(const int16_t *samples, size_t count)
+{
+    static int32_t stereo[CHUNK_FRAMES * 2];
+    size_t written;
+    while (count > 0) {
+        size_t n = MIN(count, CHUNK_FRAMES);
+        for (size_t i = 0; i < n; i++) {
+            stereo[i * 2] = stereo[i * 2 + 1] = (int32_t)samples[i] << 16;
+        }
+        i2s_channel_write(s_tx, stereo, n * 2 * sizeof(int32_t), &written, 1000);
+        samples += n;
+        count -= n;
+    }
+}
+
 static esp_err_t play(const int32_t *buf, size_t frames)
 {
     size_t written;

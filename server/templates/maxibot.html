@@ -20,6 +20,7 @@
 <label>Pan <strong id="pan-value">90</strong><input id="pan" type="range" min="0" max="180" value="90"></label>
 <label>Tilt <strong id="tilt-value">90</strong><input id="tilt" type="range" min="20" max="160" value="90"></label>
 <button class="secondary" type="button" id="center">Center</button>
+<label>Backlight <strong id="bl-value">100</strong><input id="bl" type="range" min="0" max="100" value="100"></label>
 <label class="switch"><input type="checkbox" role="switch" id="irled">IR LEDs</label>
 </section></div>
 <script>
@@ -41,6 +42,8 @@ for (const axis of ['pan', 'tilt']) {
   $(axis).onchange = () => command(`head ${$('pan').value} ${$('tilt').value}`);
 }
 $('center').onclick = () => command('head center');
+$('bl').oninput = () => { $('bl-value').textContent = $('bl').value; };
+$('bl').onchange = () => command('bl ' + $('bl').value);
 // The robot has no IR LED state query; it boots with them off. The reply is "IR LEDs on|off".
 $('irled').onchange = async () => {
   await command('irled ' + ($('irled').checked ? 'on' : 'off'));
@@ -48,6 +51,10 @@ $('irled').onchange = async () => {
   const match = /IR LEDs (on|off)/.exec($('status').textContent);
   $('irled').checked = match ? match[1] === 'on' : !$('irled').checked;
 };
-command('head');
+command('head').then(async () => {
+  await command('bl');
+  const match = /BACKLIGHT (\d+)/.exec($('status').textContent);
+  if (match) { $('bl').value = match[1]; $('bl-value').textContent = match[1]; }
+});
 </script>
 {% endblock %}

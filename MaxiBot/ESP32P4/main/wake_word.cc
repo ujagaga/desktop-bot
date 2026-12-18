@@ -20,6 +20,7 @@
 extern "C" {
 #include "audio.h"
 #include "cmd.h"
+#include "voice.h"
 }
 #include "wake_word.h"
 #include "wake_word_model.h"
@@ -53,6 +54,7 @@ volatile uint32_t inferenceCount = 0;
 volatile uint8_t maxProbability = 0;
 volatile uint32_t maxInferenceUs = 0;
 volatile int16_t peakSample = 0;
+StreamBufferHandle_t volatile captureBuffer = nullptr;
 
 bool setupFrontend() {
   FrontendConfig config;
@@ -149,6 +151,7 @@ void checkDetection() {
 
   detectionCount = detectionCount + 1;
   ESP_LOGI(TAG, "\"hey jarvis\" detected");
+  voice_start();
   memset(probabilities, 0, sizeof(probabilities));
   ignoreSlices = -MIN_SLICES_BEFORE_DETECTION;
 }
@@ -167,6 +170,8 @@ void listenTask(void *) {
       int16_t level = abs(samples[i]);
       if (level > peakSample) peakSample = level;
     }
+    StreamBufferHandle_t capture = captureBuffer;
+    if (capture) xStreamBufferSend(capture, samples, count * sizeof(samples[0]), 0);
 
     const int16_t *pending = samples;
     size_t remaining = count;
@@ -212,6 +217,10 @@ void wake_word_start(void) {
   if (initError) {
     ESP_LOGE(TAG, "%s", initError);
   }
+}
+
+void wake_word_set_capture(StreamBufferHandle_t buffer) {
+  captureBuffer = buffer;
 }
 
 void wake_word_register_command(void) {

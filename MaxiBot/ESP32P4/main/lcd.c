@@ -1,8 +1,10 @@
 /*
  * ST7789 LCD text screen: four lines of 28 characters in landscape.
  */
+#include <stdlib.h>
 #include <string.h>
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -10,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "cmd.h"
 #include "config.h"
 #include "font.h"
 #include "lcd.h"
@@ -85,7 +88,62 @@ void lcd_init(void)
     assert(s_frame != NULL);
     lcd_text(NULL, NULL, NULL, NULL);
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
-    gpio_set_level(LCD_BL_PIN, LCD_BL_ON);
+
+    /* Backlight PWM; timer 0 and channels 0-1 are the head servos'. */
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_1,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+    const ledc_channel_config_t channel = {
+        .gpio_num = LCD_BL_PIN,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_2,
+        .timer_sel = LEDC_TIMER_1,
+        .flags.output_invert = !LCD_BL_ON,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel));
+    lcd_backlight(100);
+}
+
+static int s_backlight;
+
+void lcd_backlight(int percent)
+{
+    s_backlight = percent;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, percent * 1023 / 100);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2);
+}
+
+static int cmd_bl(int argc, char **argv)
+{
+    if (argc == 2) {
+        char *end;
+        long percent = strtol(argv[1], &end, 10);
+        if (*end || percent < 0 || percent > 100) {
+            cmd_printf("ERR bl <0-100>\n");
+            return 1;
+        }
+        lcd_backlight(percent);
+    } else if (argc != 1) {
+        cmd_printf("ERR bl [0-100]\n");
+        return 1;
+    }
+    cmd_printf("BACKLIGHT %d\n", s_backlight);
+    return 0;
+}
+
+void lcd_register_command(void)
+{
+    const esp_console_cmd_t cmd = {
+        .command = "bl",
+        .help = "bl | bl <0-100>   LCD backlight brightness in percent (100 after boot)",
+        .func = cmd_bl,
+    };
+    cmd_register(&cmd);
 }
 
 _Static_assert(4 * FONT_H <= LCD_H - LCD_PAD_TOP - LCD_PAD_BOTTOM, "4 text lines must fit");

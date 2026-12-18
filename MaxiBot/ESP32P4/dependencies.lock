@@ -1,4 +1,14 @@
 dependencies:
+  espressif/cjson:
+    component_hash: e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.7.19~2
   espressif/cmake_utilities:
     component_hash: 351350613ceafba240b761b4ea991e0f231ac7a9f59a9ee901f751bddc0bb18f
     dependencies:
@@ -30,7 +40,7 @@ dependencies:
       require: private
       version: '>=5.1'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.5.0
   espressif/esp-tflite-micro:
@@ -132,7 +142,7 @@ dependencies:
       require: private
       version: '>=5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.0.0
   espressif/esp_serial_slave_link:
@@ -189,6 +199,16 @@ dependencies:
     - esp32c61
     - esp32s31
     version: 2.3.0
+  espressif/esp_websocket_client:
+    component_hash: 5a1afd42ebf82269a50245fcc163c69e1b71b3c9d920836d8ddcc47cbadac398
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.9.0
   espressif/esp_wifi_remote:
     component_hash: faa185898a843b9d7d0456e4094a3b5f1491a48ddd57ce0e5179e13ac6243f2c
     dependencies:
@@ -226,7 +246,7 @@ dependencies:
       require: private
       version: '>=5.5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -289,13 +309,18 @@ dependencies:
       type: service
     version: 4.0.1
 direct_dependencies:
+- espressif/cjson
+- espressif/esp-nn
 - espressif/esp-tflite-micro
 - espressif/esp_hosted
+- espressif/esp_sccb_intf
 - espressif/esp_video
+- espressif/esp_websocket_client
 - espressif/esp_wifi_remote
 - espressif/mdns
+- espressif/usb
 - idf
 - rjrp44/vl53l5cx
-manifest_hash: 96dcf51011ab261e8ea416b42b32f98818c0a411216f6bb0e324139b10e13056
+manifest_hash: df978f0ab133c7313b8509d3c89976c2f7fe751bc100ab8896eb67ec687f2964
 target: esp32p4
 version: 3.0.0
