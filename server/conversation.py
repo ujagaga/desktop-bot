@@ -9,6 +9,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import secrets
 from datetime import datetime, timezone
 from hmac import compare_digest
@@ -37,6 +38,13 @@ LANGUAGE_FILE = web.AppKey('language_file', str)
 COMMANDS = web.AppKey('commands', dict)
 # Session id -> (device, seen, http) so the robot's camera can POST /snapshot into it.
 SNAPSHOT_TARGETS = web.AppKey('snapshot_targets', dict)
+# MaxiBot camera, measured: 800x800 frames, about 16 px per degree on both axes; a larger
+# pan moves a face left in the frame, a larger tilt moves it down.
+FRAME_CENTER = 400
+PX_PER_DEGREE = 16
+AIM_TRIES = 3
+AIM_TOLERANCE_PX = 48
+AIM_SETTLE_S = 0.6
 
 
 def settings():
@@ -45,6 +53,7 @@ def settings():
         'gemini_key': os.environ.get('GEMINI_API_KEY') or getattr(appsettings, 'GEMINI_API_KEY', ''),
         'model': getattr(appsettings, 'GEMINI_MODEL', 'gemini-3.1-flash-live-preview'),
         'recognize_url': getattr(appsettings, 'RECOGNIZE_URL', 'http://127.0.0.1:8040/recognize'),
+        'robot_url': 'http://' + getattr(appsettings, 'ROBOT_HOST', '192.168.1.110'),
         'max_sessions': getattr(appsettings, 'GEMINI_MAX_SESSIONS', 2),
         'voice': getattr(appsettings, 'GEMINI_VOICE', ''),
         'instructions': getattr(appsettings, 'GEMINI_SYSTEM_INSTRUCTION',
@@ -185,6 +194,40 @@ async def observe(jpeg, device, seen, http, config):
     return names
 
 
+async def aim_at_face(http, config):
+    """After the wake word's sound turn, center the head on the largest face, pan and tilt.
+    The sound direction often overshoots and gives no tilt; with no face the head stays."""
+    robot = config.get('robot_url')
+    if not robot:
+        return
+    timeout = aiohttp.ClientTimeout(total=10)
+
+    async def command(text):
+        async with http.get(robot + '/command', params={'cmd': text}, timeout=timeout) as response:
+            return await response.text()
+
+    try:
+        for _ in range(AIM_TRIES):
+            await asyncio.sleep(AIM_SETTLE_S)  # let the head stop before taking a frame
+            async with http.get(robot + '/jpg', timeout=timeout) as response:
+                jpeg = await response.read()
+            async with http.post(config['recognize_url'], data=jpeg, timeout=timeout,
+                headers={'X-API-Key': config['api_key'], 'Content-Type': 'image/jpeg'}) as response:
+                faces = (await response.json()).get('faces', [])
+            if not faces:
+                return
+            x, y, w, h = max((face['box'] for face in faces), key=lambda box: box[2] * box[3])
+            dx, dy = x + w / 2 - FRAME_CENTER, y + h / 2 - FRAME_CENTER
+            if abs(dx) < AIM_TOLERANCE_PX and abs(dy) < AIM_TOLERANCE_PX:
+                return
+            head = re.search(r'pan ([\d.]+) tilt ([\d.]+)', await command('head'))
+            if head is None:
+                return
+            await command(f'head {float(head[1]) + dx / PX_PER_DEGREE:.0f} {float(head[2]) - dy / PX_PER_DEGREE:.0f}')
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError) as error:
+        logger.warning('Face aim failed: %s', type(error).__name__)
+
+
 async def device_messages(device, upstream, http, config, seen):
     async for message in device:
         if message.type == aiohttp.WSMsgType.BINARY:
@@ -319,14 +362,15 @@ async def conversation(request):
                 tasks = [asyncio.create_task(device_messages(device, upstream, http, config, seen)),
                          asyncio.create_task(gemini_messages(device, upstream, request.app[COMMANDS], seen, config,
                                                              request.app[LANGUAGE_FILE]))]
+                aim = asyncio.create_task(aim_at_face(http, config))
                 try:
                     done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
                         task.result()
                 finally:
-                    for task in tasks:
+                    for task in tasks + [aim]:
                         task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(*tasks, aim, return_exceptions=True)
     except Exception as error:
         # Provider exceptions can contain credentials or transcripts: never echo them.
         logger.warning('Conversation ended: %s', type(error).__name__)

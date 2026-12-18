@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
+import aiohttp
 import numpy as np
 
 from aiohttp import web, WSMsgType
@@ -37,10 +38,19 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         async def recognize(request):
             self.assertEqual(request.headers['X-API-Key'], 'device-secret')
             self.assertEqual(await request.read(), b'jpeg')
-            return web.json_response({'names': ['Alice'], 'faces': [{'name': 'Alice'}]})
+            return web.json_response({'names': ['Alice'], 'faces': self.faces.pop(0) if self.faces else [{'name': 'Alice'}]})
+        self.robot_commands = []
+        self.faces = []
+        async def jpg(request):
+            return web.Response(body=b'jpeg', content_type='image/jpeg')
+        async def command(request):
+            self.robot_commands.append(request.query['cmd'])
+            return web.Response(text='HEAD pan 90.0 tilt 90.0 (target 90.0 90.0)')
         fake = web.Application()
         fake.router.add_get('/live', gemini)
         fake.router.add_post('/recognize', recognize)
+        fake.router.add_get('/jpg', jpg)
+        fake.router.add_get('/command', command)
         self.fake = TestServer(fake)
         await self.fake.start_server()
         self.config = {'api_key': 'device-secret', 'gemini_key': 'cloud-secret',
@@ -176,6 +186,16 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await ws.close()
         reloaded = conversation.create_app(dict(self.config), voice_file=self.voice_file)
         self.assertEqual(reloaded[conversation.CONFIG]['language'], 'en')
+
+    async def test_head_is_centered_on_a_face(self):
+        # Face 128 px right of and 100 px above center: pan +8, tilt +6; then it is centered.
+        self.faces = [[{'box': [478, 250, 100, 100]}], [{'box': [350, 350, 100, 100]}]]
+        config = dict(self.config, robot_url=str(self.fake.make_url('')).rstrip('/'))
+        conversation.AIM_SETTLE_S, settle = 0, conversation.AIM_SETTLE_S
+        self.addCleanup(setattr, conversation, 'AIM_SETTLE_S', settle)
+        async with aiohttp.ClientSession() as http:
+            await conversation.aim_at_face(http, config)
+        self.assertEqual(self.robot_commands, ['head', 'head 98 96'])
 
     async def test_snapshot_is_recognized_locally(self):
         ws = await self.connect()

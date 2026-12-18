@@ -48,10 +48,20 @@ def embed(img, face):
     return feature.flatten() / np.linalg.norm(feature)
 
 
+# YuNet misses large, close faces at full camera resolution; detect on a copy this wide.
+DETECT_SIZE = 320
+
+
 def detect(img):
-    detector.setInputSize((img.shape[1], img.shape[0]))
-    _, faces = detector.detect(img)
-    return faces if faces is not None else np.empty((0, 15), np.float32)
+    """Faces as YuNet rows (box, 5 landmarks, score) in full-image coordinates."""
+    scale = min(1.0, DETECT_SIZE / max(img.shape[:2]))
+    small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else img
+    detector.setInputSize((small.shape[1], small.shape[0]))
+    _, faces = detector.detect(small)
+    if faces is None:
+        return np.empty((0, 15), np.float32)
+    faces[:, :14] /= scale
+    return faces
 
 
 def load_faces():
