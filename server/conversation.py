@@ -47,6 +47,8 @@ PX_PER_DEGREE = 16
 AIM_TRIES = 3
 AIM_TOLERANCE_PX = 48
 AIM_SETTLE_S = 0.6
+# With no face in view, look this much higher once: a standing or leaning person is above the frame.
+SEARCH_TILT_DEGREES = 20
 # Mean gray level (0-255) below which the IR LEDs light the frame while aiming.
 DARK_LEVEL = 60
 # Said instead of the chime when the camera recognizes someone at the start of a session.
@@ -259,10 +261,11 @@ async def greet_and_aim(device, upstream, seen, http, config):
             return await response.text()
 
     known = []  # recognized names, from every frame
+    searched = False
     lit = False
     settle = 0  # the sound turn ended while the session connected
     try:
-        for _ in range(AIM_TRIES + 1):
+        for _ in range(AIM_TRIES + 2):  # + the IR frame and the look-up frame
             await asyncio.sleep(settle)  # let the head stop before taking a frame
             settle = AIM_SETTLE_S
             async with http.get(robot + '/jpg', timeout=timeout) as response:
@@ -275,6 +278,13 @@ async def greet_and_aim(device, upstream, seen, http, config):
                 continue
             faces = await observe(jpeg, device, seen, http, config)
             known += [face['name'] for face in faces if face.get('name') not in (None, 'unknown')]
+            if not faces and not searched:
+                searched = True
+                head = re.search(r'pan ([\d.]+) tilt ([\d.]+)', await command('head'))
+                if head is None:
+                    break
+                await command(f'head {float(head[1]):.0f} {float(head[2]) + SEARCH_TILT_DEGREES:.0f}')
+                continue
             if not faces:
                 break
             x, y, w, h = max((face['box'] for face in faces), key=lambda box: box[2] * box[3])
@@ -369,6 +379,7 @@ async def gemini_messages(device, upstream, commands, seen, config, language_fil
         if 'toolCall' in data:
             responses = []
             for call in data['toolCall'].get('functionCalls', []):
+                logger.info('Tool call %s %s', call.get('name'), json.dumps(call.get('args') or {}, ensure_ascii=False))
                 if call.get('name') == PEOPLE_TOOL['name']:
                     response = {'result': json.dumps(seen or 'No camera observation.')}
                 elif call.get('name') == LANGUAGE_TOOL['name']:
@@ -396,6 +407,7 @@ async def gemini_messages(device, upstream, commands, seen, config, language_fil
                         await device.send_bytes(pcm[start:start + DEVICE_FRAME_BYTES])
         for field, role in [('inputTranscription', 'user'), ('outputTranscription', 'assistant')]:
             if content.get(field, {}).get('text'):
+                logger.info('%s: %s', role, content[field]['text'])
                 await device.send_json({'type': 'transcript', 'role': role, 'text': content[field]['text']})
         if content.get('turnComplete'):
             await device.send_json({'type': 'turn_complete'})
@@ -533,4 +545,5 @@ def create_app(config=None, gemini_url=GEMINI_URL, voice_file=None, commands_dir
 
 
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     web.run_app(create_app(), host='0.0.0.0', port=8041, access_log=None)

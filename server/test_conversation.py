@@ -226,9 +226,10 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dark_frame_lights_ir_while_aiming(self):
         self.frame = cv2.imencode('.jpg', np.zeros((80, 80), np.uint8))[1].tobytes()
-        self.faces = [[]]
+        self.faces = [[], []]
         device, _ = await self.greet_and_aim()
-        self.assertEqual(self.robot_commands, ['irled on', 'irled off'])
+        # No face: look 20 degrees up once, then give up.
+        self.assertEqual(self.robot_commands, ['irled on', 'head', 'head 90 110', 'irled off'])
         self.assertEqual(device, [{'type': 'chime'}])
 
     async def test_show_name_writes_ascii_and_rejects_sentences(self):
