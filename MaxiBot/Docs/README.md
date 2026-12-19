@@ -91,17 +91,22 @@ tilt sleep, wheel motors and drive page, docking, face bitmaps, CAM UART link.
 
 ## Display
 
-The LCD does not show faces. Planned screens:
+The LCD does not show faces. Screens (done):
 
-- **Idle**: a calm, slow animation (for example a flat line or a breathing dot).
-- **Listening**: graphics follow the microphone level after the wake word.
-- **Speaking**: graphics follow the reply audio. The playback task computes
-  the level of each 20 ms block (RMS), and the screen draws bars or a
-  waveform from the last few levels, at about 25-30 fps.
-- **Text**: shown instead of graphics when there is real text to read:
-  Wi-Fi setup (AP name, password, IP to open), the station IP after connect,
-  errors (NO WI-FI, NO SERVER), and gateway `display` messages that carry text
-  or a clock.
+- **Idle and listening**: a flat line, also once Wi-Fi is connected (the IP
+  is no longer shown; use `maxibot.local` or `wifi ip`).
+- **Speaking**: a smooth wave (3 periods, tapered at the ends) across the full
+  width, as tall as the reply's loudest sample of the last 50 ms, moving at
+  20 fps. It returns to the flat line when the robot stops speaking.
+- **Text**: Wi-Fi setup (AP name, password, address to open), OTA progress,
+  voice errors, and gateway `display` messages. A clock or a name is drawn as
+  one centered line at the largest font scale that fits.
+- **Night lamp**: `lamp on` makes the screen white at full backlight (the saved
+  `bl` level is kept) and nothing else draws until `lamp off`. Voice tools
+  `light_on` and `light_off` call it.
+
+The backlight is PWM: `bl <0-100>` sets it, saves it in NVS, and it is
+restored at boot.
 
 Gateway `display` messages with a `face` number have no face to show. MaxiBot
 ignores the face and shows only the text, if any.
@@ -114,13 +119,16 @@ angle instead of jumping to it.
 
 The head moves on its own:
 
-- **Face the speaker.** The four microphones give the direction of a voice
-  (time difference between mics, GCC-PHAT). After the wake word, the head pans
-  toward the voice. Then face detection (esp-dl) on camera frames takes over
-  and keeps the nearest face centered. With no face in view, the head stays
-  pointed at the voice. Only detection runs on the robot. Recognizing who it
-  is happens on the server, from the snapshot sent at each session, so new
-  people can be added there at any time.
+- **Face the speaker.** (Done.) The four microphones give the direction of a
+  voice (GCC-PHAT on the loudest speech-band windows of the last 1.5 s).
+  After the wake word, the head pans toward the voice, unless the robot's own
+  speaker played in that time or the voice is within 15 degrees of ahead
+  (`dir last` shows the decision). The mics lie flat, so they give no tilt.
+  Then the gateway, on the server, finds the face in camera frames and
+  centers the head on it, pan and tilt, lighting the IR LEDs if the room is
+  dark; only after that does the robot greet a known face by name or chime.
+  The mics need their own openings: with the plastic cover on, sound reached
+  all four through one path and the direction was meaningless.
 - **Nod.** Small tilt movements while the user speaks (acknowledging) and
   while the robot replies.
 
@@ -247,7 +255,7 @@ ir delete <name>
 ## Build phases
 
 Each phase ends with something testable on the robot. Status as of
-2026-10-28 is in brackets.
+2026-12-19 is in brackets.
 
 1. **Console and Wi-Fi.** ESP-Hosted host side on the P4, Wi-Fi station with
    NVS credentials, `wifi set/clear/ip/host`, USB-Serial-JTAG console, HTTP
@@ -268,17 +276,16 @@ Each phase ends with something testable on the robot. Status as of
    many frames. This needs no speaker. The two mics on the same line are
    always aligned.
    Then `audio dir` prints the voice direction.
-   [Started: I2S0 full duplex, `audio test`, `GET /audio.wav`. Code for all
-   four mics written and builds, not run: one capture task reads both lines
-   (frames mic1-mic4), `audio test` prints each mic's level and whether the
-   lines are aligned, `/audio.wav` has four channels, the wake word listens
-   to `AUDIO_WAKE_MIC`. `audio dir` not started (needs the mic positions).]
+   [Done: all four mics, `audio test`, `GET /audio.wav` (four channels;
+   `raw=1` gives unclipped 32-bit samples, up to 40 s). The direction command
+   is `dir [turn | last]` instead of `audio dir`.]
 4. **Wake word.** microWakeWord with the MiniBot model, `ww` statistics
-   command. [Ported and builds; not tested until the mic works. A detection
-   only logs for now.]
+   command. [Done: a detection turns the head and starts a voice session.]
 5. **Voice.** Gateway session, chime, playback, follow-up window, `voice ...`
-   commands. Test: a full spoken conversation.
+   commands. Test: a full spoken conversation. [Done; gateway on Gecko,
+   `ws://Gecko.local:8041/conversation`.]
 6. **Sound graphics.** Level-following screens for listening and speaking.
+   [Done for speaking; listening shows the flat line.]
 7. **Head servos.** `head` commands, smooth motion, nodding.
    [Started: `head <pan> <tilt>`, `head center`, smooth motion. No nodding or
    `head auto` yet.]
@@ -291,8 +298,7 @@ Each phase ends with something testable on the robot. Status as of
    19-25 fps at 800x800 through the router, 35 fps (the camera's limit)
    over a direct hotspot link.]
 10. **OTA.** GitHub firmware check for the P4.
-    [Written as on MiniBot, builds; not tested on the board yet. Needs one
-    USB flash for the new partition table (two 4 MB slots).]
+    [Done. The board's USB is broken, so OTA is the only way to flash.]
     After each Wi-Fi connection, and on `ota check`, the robot reads
     `FIRMWARE_VERSION` from `ESP32P4/main/config.h` at the latest `main`
     commit and installs `ESP32P4/build/maxibot.bin` from the same commit if

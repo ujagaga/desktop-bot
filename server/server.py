@@ -31,7 +31,7 @@ from flask import Flask, jsonify, render_template, request, session, abort, send
 MODELS = pathlib.Path(__file__).parent / "models"
 FACES = pathlib.Path(__file__).parent / "faces"
 COSINE_THRESHOLD = 0.363  # OpenCV's recommended SFace threshold
-NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")  # a name becomes a directory name
+NAME_RE = re.compile(r"[\w-]{1,32}")  # a name becomes a directory name; \w takes č, ć, š, ž, đ
 
 detector = cv2.FaceDetectorYN_create(
     str(MODELS / "face_detection_yunet_2023mar.onnx"), "", (320, 320),
@@ -192,7 +192,7 @@ def enroll():
     # API keys are validated above; browser uploads carry the page's CSRF token.
     name = request.form.get("name", "").strip()
     if not NAME_RE.fullmatch(name):
-        return jsonify(error="name must be 1-32 chars of letters, digits, _ or -"), 400
+        return jsonify(error="name must be 1-32 letters, digits, _ or -"), 400
 
     blob = image_from_request()
     img = decode(blob)

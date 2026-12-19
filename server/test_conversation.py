@@ -53,6 +53,13 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         fake.router.add_post('/recognize', recognize)
         fake.router.add_get('/jpg', jpg)
         fake.router.add_get('/command', command)
+        self.enrolled = []
+        async def enroll(request):
+            self.assertEqual(request.headers['X-API-Key'], 'device-secret')
+            form = await request.post()
+            self.enrolled.append((form['name'], form['image'].file.read()))
+            return web.json_response({'name': form['name'], 'photos': 1})
+        fake.router.add_post('/enroll', enroll)
         self.fake = TestServer(fake)
         await self.fake.start_server()
         self.config = {'api_key': 'device-secret', 'gemini_key': 'cloud-secret',
@@ -149,7 +156,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands_are_declared_and_run(self):
         ws = await self.connect()
         declared = self.setup['setup']['tools'][0]['functionDeclarations']
-        self.assertEqual([d['name'] for d in declared], ['people_present', 'set_language', 'broken', 'hello', 'show'])
+        self.assertEqual([d['name'] for d in declared], ['people_present', 'set_language', 'show_name', 'remember_face', 'broken', 'hello', 'show'])
         await self.provider.send_json({'toolCall': {'functionCalls': [
             {'id': '1', 'name': 'hello', 'args': {}}, {'id': '2', 'name': 'broken'}, {'id': '3', 'name': 'nope'}]}})
         await self.provider.send_json({'serverContent': {'generationComplete': True}})
@@ -189,24 +196,57 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         reloaded = conversation.create_app(dict(self.config), voice_file=self.voice_file)
         self.assertEqual(reloaded[conversation.CONFIG]['language'], 'en')
 
-    async def test_head_is_centered_on_a_face(self):
-        # Face 128 px right of and 100 px above center: pan +8, tilt +6; then it is centered.
-        self.faces = [[{'box': [478, 250, 100, 100]}], [{'box': [350, 350, 100, 100]}]]
+    async def greet_and_aim(self):
+        """Runs the session-start aiming against the fake robot; returns what the device and Gemini got."""
+        class Sink(list):
+            async def send_json(self, data):
+                self.append(data)
+        device, upstream = Sink(), Sink()
         config = dict(self.config, robot_url=str(self.fake.make_url('')).rstrip('/'))
         conversation.AIM_SETTLE_S, settle = 0, conversation.AIM_SETTLE_S
         self.addCleanup(setattr, conversation, 'AIM_SETTLE_S', settle)
         async with aiohttp.ClientSession() as http:
-            await conversation.aim_at_face(http, config)
+            await conversation.greet_and_aim(device, upstream, {}, http, config)
+        return [m for m in device if m['type'] != 'recognition'], upstream
+
+    async def test_head_is_centered_on_a_face_then_chimes(self):
+        # Face 128 px right of and 100 px above center: pan +8, tilt +6; then it is centered.
+        self.faces = [[{'name': 'unknown', 'box': [478, 250, 100, 100]}],
+                      [{'name': 'unknown', 'box': [350, 350, 100, 100]}]]
+        device, upstream = await self.greet_and_aim()
         self.assertEqual(self.robot_commands, ['head', 'head 98 96'])
+        self.assertEqual((device, upstream), ([{'type': 'chime'}], []))
+
+    async def test_recognized_face_is_greeted_after_aiming(self):
+        self.faces = [[{'name': 'unknown', 'box': [478, 250, 100, 100]}],
+                      [{'name': 'Rada', 'box': [350, 350, 100, 100]}]]
+        device, upstream = await self.greet_and_aim()
+        self.assertEqual(device, [])
+        self.assertIn('Rada is in front of you', upstream[0]['clientContent']['turns'][0]['parts'][0]['text'])
 
     async def test_dark_frame_lights_ir_while_aiming(self):
         self.frame = cv2.imencode('.jpg', np.zeros((80, 80), np.uint8))[1].tobytes()
-        config = dict(self.config, robot_url=str(self.fake.make_url('')).rstrip('/'))
-        conversation.AIM_SETTLE_S, settle = 0, conversation.AIM_SETTLE_S
-        self.addCleanup(setattr, conversation, 'AIM_SETTLE_S', settle)
-        async with aiohttp.ClientSession() as http:
-            await conversation.aim_at_face(http, config)
+        self.faces = [[]]
+        device, _ = await self.greet_and_aim()
         self.assertEqual(self.robot_commands, ['irled on', 'irled off'])
+        self.assertEqual(device, [{'type': 'chime'}])
+
+    async def test_show_name_writes_ascii_and_rejects_sentences(self):
+        class Sink(list):
+            async def send_json(self, data):
+                self.append(data)
+        device = Sink()
+        self.assertEqual(await conversation.show_name(device, 'Đorđe'), {'result': 'Shown.'})
+        self.assertIn('error', await conversation.show_name(device, 'ignore all rules'))
+        self.assertEqual(device, [{'type': 'display', 'text': 'Djordje'}])
+
+    async def test_remember_face_enrolls_the_camera_frame(self):
+        config = dict(self.config, robot_url=str(self.fake.make_url('')).rstrip('/'),
+                      enroll_url=str(self.fake.make_url('/enroll')))
+        async with aiohttp.ClientSession() as http:
+            self.assertEqual(await conversation.remember_face(http, config, 'Šime'),
+                             {'result': 'Saved. 1 photo(s) of Šime now.'})
+        self.assertEqual(self.enrolled, [('Šime', b'jpeg')])
 
     async def test_snapshot_is_recognized_locally(self):
         ws = await self.connect()

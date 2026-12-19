@@ -2,7 +2,7 @@
  * Voice session with the Gemini gateway, ported from MiniBot/ESP32_S3/voice.cpp
  * (git history). The gateway protocol: binary frames are 16 kHz 16-bit mono
  * PCM both ways; text frames are JSON ("ready", "transcript", "interrupted",
- * "display", "turn_complete", "session_ending", "error" from the gateway;
+ * "display", "chime", "turn_complete", "session_ending", "error" from the gateway;
  * "audio_end" and "stop" from the robot).
  *
  * The websocket client runs its own task and only queues audio and sets
@@ -206,6 +206,8 @@ static void handle_text(const char *data, int len)
             s_last_activity_ms = now_ms();
         }
         ESP_LOGI(TAG, "%s: %s", role ? role : "?", text ? text : "");
+    } else if (strcmp(type, "chime") == 0) {
+        queue_chime();
     } else if (strcmp(type, "interrupted") == 0) {
         drain(s_play);
     } else if (strcmp(type, "error") == 0) {
@@ -217,11 +219,7 @@ static void handle_text(const char *data, int len)
         const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(doc, "text"));
         const cJSON *seconds = cJSON_GetObjectItem(doc, "seconds");
         if (clock || text) {
-            if (clock) {
-                lcd_big(clock);
-            } else {
-                lcd_text(text, NULL, NULL, NULL);
-            }
+            lcd_big(clock ? clock : text);
             s_display_held = true;
             s_display_start_ms = now_ms();
             s_display_hold_ms = cJSON_IsNumber(seconds) ? MIN(MAX((int)seconds->valuedouble, 0), MAX_DISPLAY_S) * 1000 : 0;
@@ -265,12 +263,15 @@ static void start_session(void)
     s_audio_since_end = false;
     s_end_requested = false;
     drain(s_mic);
-    queue_chime();
+    /* The gateway chimes, or greets a recognized face, once the head faces the speaker; when there
+     * is no gateway to do it, chime now. */
     if (!s_key[0]) {
+        queue_chime();
         show_result("not configured");
         return;
     }
     if (!wifi_connected()) {
+        queue_chime();
         show_result("no Wi-Fi");
         return;
     }
@@ -286,6 +287,7 @@ static void start_session(void)
     };
     s_client = esp_websocket_client_init(&cfg);
     if (s_client == NULL) {
+        queue_chime();
         show_result("client init failed");
         return;
     }

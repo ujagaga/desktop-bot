@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import unicodedata
 from datetime import datetime, timezone
 from hmac import compare_digest
 
@@ -48,6 +49,13 @@ AIM_TOLERANCE_PX = 48
 AIM_SETTLE_S = 0.6
 # Mean gray level (0-255) below which the IR LEDs light the frame while aiming.
 DARK_LEVEL = 60
+# Said instead of the chime when the camera recognizes someone at the start of a session.
+GREETING = ('(Camera: {name} is in front of you.) Reply with only "Da, " and their name in the Serbian '
+            'vocative, for example "Da, Rado"; in English only "Yes, {name}". Nothing else.')
+# Same rule as the recognition server's: a name becomes a directory name there.
+NAME_RE = re.compile(r'[\w-]{1,32}')
+# The robot's font is ASCII.
+ASCII_LETTERS = str.maketrans({'đ': 'dj', 'Đ': 'Dj'})
 
 
 def settings():
@@ -56,6 +64,7 @@ def settings():
         'gemini_key': os.environ.get('GEMINI_API_KEY') or getattr(appsettings, 'GEMINI_API_KEY', ''),
         'model': getattr(appsettings, 'GEMINI_MODEL', 'gemini-3.1-flash-live-preview'),
         'recognize_url': getattr(appsettings, 'RECOGNIZE_URL', 'http://127.0.0.1:8040/recognize'),
+        'enroll_url': getattr(appsettings, 'ENROLL_URL', 'http://127.0.0.1:8040/enroll'),
         'robot_url': 'http://' + getattr(appsettings, 'ROBOT_HOST', '192.168.1.110'),
         'max_sessions': getattr(appsettings, 'GEMINI_MAX_SESSIONS', 2),
         'voice': getattr(appsettings, 'GEMINI_VOICE', ''),
@@ -112,6 +121,14 @@ LANGUAGE_TOOL = {'name': 'set_language', 'description': 'Call when the user spea
                  'English than the current conversation language; then reply in that language.',
                  'parameters': {'type': 'OBJECT', 'properties': {'language': {'type': 'STRING', 'enum': ['sr', 'en']}},
                                 'required': ['language']}}
+NAME_PARAMETERS = {'type': 'OBJECT', 'properties': {'name': {'type': 'STRING'}}, 'required': ['name']}
+SHOW_NAME_TOOL = {'name': 'show_name', 'description': 'When the user asks to be remembered ("Zapamti me", '
+                  '"Remember me"): ask their name, call this to show it on the robot screen, then ask whether it '
+                  'is written correctly. If not, ask again and call this with the correction. One word.',
+                  'parameters': NAME_PARAMETERS}
+REMEMBER_TOOL = {'name': 'remember_face', 'description': 'After the user confirmed the name shown by show_name, '
+                 'call this with that name to store a camera photo of their face under it; say whether it worked.',
+                 'parameters': NAME_PARAMETERS}
 
 
 def setup_message(config, now=None, commands=None):
@@ -133,7 +150,7 @@ def setup_message(config, now=None, commands=None):
         setup['systemInstruction']['parts'][0]['text'] += (
             f" Conversation language: {LANGUAGES[config['language']]}. Speak it from your first words, including tool"
             ' results. If the user speaks the other of Serbian and English, call set_language and switch.')
-    setup['tools'] = [{'functionDeclarations': [PEOPLE_TOOL, LANGUAGE_TOOL] + [
+    setup['tools'] = [{'functionDeclarations': [PEOPLE_TOOL, LANGUAGE_TOOL, SHOW_NAME_TOOL, REMEMBER_TOOL] + [
         {'name': name, 'description': module.DESCRIPTION} for name, module in (commands or {}).items()]}]
     if commands:
         setup['systemInstruction']['parts'][0]['text'] += (' When a tool fits the request, call it and say its'
@@ -178,7 +195,8 @@ async def run_command(commands, call, device):
 
 
 async def observe(jpeg, device, seen, http, config):
-    """Recognize faces in a JPEG, tell the device, and keep the result for the people_present tool."""
+    """Recognize faces in a JPEG, tell the device, and keep the result for the people_present tool.
+    Returns the faces: name, score and box each."""
     if not jpeg or len(jpeg) > 1024 * 1024:
         raise ValueError('JPEG must contain 1 byte to 1 MB.')
     try:
@@ -194,13 +212,43 @@ async def observe(jpeg, device, seen, http, config):
     names = result.get('names', [])
     await device.send_json({'type': 'recognition', 'faces': result.get('faces', []), 'names': names})
     seen.update(observed_at=datetime.now(timezone.utc).isoformat(), people_present=names)
-    return names
+    return result.get('faces', [])
 
 
-async def aim_at_face(http, config):
-    """After the wake word's sound turn, center the head on the largest face, pan and tilt.
-    The sound direction often overshoots and gives no tilt; with no face the head stays.
-    A dark frame turns the IR LEDs on until aiming ends."""
+async def show_name(device, name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        return {'error': 'The name must be one word.'}
+    shown = unicodedata.normalize('NFKD', name.translate(ASCII_LETTERS)).encode('ascii', 'ignore').decode()
+    await device.send_json({'type': 'display', 'text': shown})
+    return {'result': 'Shown.'}
+
+
+async def remember_face(http, config, name):
+    """Enroll the robot camera's current frame under name."""
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        return {'error': 'The name must be one word.'}
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with http.get(config['robot_url'] + '/jpg', timeout=timeout) as response:
+            jpeg = await response.read()
+        form = aiohttp.FormData()
+        form.add_field('name', name)
+        form.add_field('image', jpeg, filename='face.jpg', content_type='image/jpeg')
+        async with http.post(config['enroll_url'], data=form, timeout=timeout,
+                             headers={'X-API-Key': config['api_key']}) as response:
+            result = await response.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError):
+        return {'error': 'Could not take or store the photo.'}
+    if 'error' in result:
+        # e.g. "found 0 faces, need exactly 1 to enroll": the user should face the camera alone.
+        return {'error': str(result['error'])}
+    return {'result': f"Saved. {result.get('photos')} photo(s) of {name} now."}
+
+
+async def greet_and_aim(device, upstream, seen, http, config):
+    """At session start, after the wake word's sound turn: light the IR LEDs if the frame is dark,
+    center the head on the largest face (pan and tilt; the sound direction often overshoots and gives
+    no tilt; with no face the head stays), then greet a recognized face by name, or play the chime."""
     robot = config.get('robot_url')
     if not robot:
         return
@@ -210,29 +258,32 @@ async def aim_at_face(http, config):
         async with http.get(robot + '/command', params={'cmd': text}, timeout=timeout) as response:
             return await response.text()
 
+    known = []  # recognized names, from every frame
     lit = False
+    settle = 0  # the sound turn ended while the session connected
     try:
-        for _ in range(AIM_TRIES):
-            await asyncio.sleep(AIM_SETTLE_S)  # let the head stop before taking a frame
+        for _ in range(AIM_TRIES + 1):
+            await asyncio.sleep(settle)  # let the head stop before taking a frame
+            settle = AIM_SETTLE_S
             async with http.get(robot + '/jpg', timeout=timeout) as response:
                 jpeg = await response.read()
             gray = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_8)
             if not lit and gray is not None and gray.mean() < DARK_LEVEL:
                 await command('irled on')
                 lit = True
+                settle = 0.2
                 continue
-            async with http.post(config['recognize_url'], data=jpeg, timeout=timeout,
-                headers={'X-API-Key': config['api_key'], 'Content-Type': 'image/jpeg'}) as response:
-                faces = (await response.json()).get('faces', [])
+            faces = await observe(jpeg, device, seen, http, config)
+            known += [face['name'] for face in faces if face.get('name') not in (None, 'unknown')]
             if not faces:
-                return
+                break
             x, y, w, h = max((face['box'] for face in faces), key=lambda box: box[2] * box[3])
             dx, dy = x + w / 2 - FRAME_CENTER, y + h / 2 - FRAME_CENTER
             if abs(dx) < AIM_TOLERANCE_PX and abs(dy) < AIM_TOLERANCE_PX:
-                return
+                break
             head = re.search(r'pan ([\d.]+) tilt ([\d.]+)', await command('head'))
             if head is None:
-                return
+                break
             await command(f'head {float(head[1]) + dx / PX_PER_DEGREE:.0f} {float(head[2]) - dy / PX_PER_DEGREE:.0f}')
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError) as error:
         logger.warning('Face aim failed: %s', type(error).__name__)
@@ -242,6 +293,12 @@ async def aim_at_face(http, config):
                 await command('irled off')
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 logger.warning('IR LEDs left on')
+    # Ready: say so only now that the head faces the speaker.
+    if known:
+        await upstream.send_json({'clientContent': {'turns': [{'role': 'user', 'parts': [
+            {'text': GREETING.format(name=known[-1])}]}], 'turnComplete': True}})
+    else:
+        await device.send_json({'type': 'chime'})
 
 
 async def device_messages(device, upstream, http, config, seen):
@@ -298,7 +355,7 @@ def save_language(config, path, language):
     return {'result': 'saved'}
 
 
-async def gemini_messages(device, upstream, commands, seen, config, language_file):
+async def gemini_messages(device, upstream, commands, seen, config, language_file, http):
     downsampler = Downsampler()
     # gemini-4-live sends each call of one turn in its own toolCall message and speaks after every
     # toolResponse; answering them together at the end of the turn gives one reply, not one per call.
@@ -316,6 +373,10 @@ async def gemini_messages(device, upstream, commands, seen, config, language_fil
                     response = {'result': json.dumps(seen or 'No camera observation.')}
                 elif call.get('name') == LANGUAGE_TOOL['name']:
                     response = save_language(config, language_file, (call.get('args') or {}).get('language'))
+                elif call.get('name') == SHOW_NAME_TOOL['name']:
+                    response = await show_name(device, (call.get('args') or {}).get('name'))
+                elif call.get('name') == REMEMBER_TOOL['name']:
+                    response = await remember_face(http, config, (call.get('args') or {}).get('name'))
                 else:
                     response = await run_command(commands, call, device)
                 responses.append({'id': call.get('id'), 'name': call.get('name'), 'response': response})
@@ -377,8 +438,8 @@ async def conversation(request):
                     'input_sample_rate': 16000, 'output_sample_rate': OUTPUT_SAMPLE_RATE, 'channels': 1})
                 tasks = [asyncio.create_task(device_messages(device, upstream, http, config, seen)),
                          asyncio.create_task(gemini_messages(device, upstream, request.app[COMMANDS], seen, config,
-                                                             request.app[LANGUAGE_FILE]))]
-                aim = asyncio.create_task(aim_at_face(http, config))
+                                                             request.app[LANGUAGE_FILE], http))]
+                aim = asyncio.create_task(greet_and_aim(device, upstream, seen, http, config))
                 try:
                     done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
@@ -431,10 +492,10 @@ async def snapshot(request):
     if not target:
         return web.json_response({'error': 'Unknown or ended session.'}, status=404)
     try:
-        names = await observe(await request.read(), *target, request.app[CONFIG])
+        faces = await observe(await request.read(), *target, request.app[CONFIG])
     except ValueError as error:
         return web.json_response({'error': str(error)}, status=400)
-    return web.json_response({'names': names})
+    return web.json_response({'names': [face.get('name') for face in faces]})
 
 
 async def shutdown(app):

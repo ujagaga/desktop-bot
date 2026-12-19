@@ -127,7 +127,7 @@ ports 8040 and 8041 to the internet. The library page lets you:
 - Upload a photo containing exactly one face and enter the person's name.
 - Reuse a name to add another reference photo for that person.
 
-Names must contain 1–32 letters, digits, underscores, or hyphens. Upload requests
+Names must contain 1–32 letters (Serbian č, ć, š, ž, đ included), digits, underscores, or hyphens. Upload requests
 are limited to 10 MB. Newly enrolled faces are available immediately and persist
 across restarts.
 
@@ -207,6 +207,35 @@ selects a prebuilt Gemini voice; `GET /voice` lists voices and the current one,
 and `POST /voice` with `{"voice": "<name>"}` (or `""` for the default) saves a
 choice in `server/voice.json` that overrides it. Both require `X-API-Key`.
 
+Use `GEMINI_MODEL = "gemini-4-live"`: gemini-3.1-flash-live-preview often went
+silent after tool calls. gemini-4-live speaks after every tool response, so the
+gateway answers all tool calls of one turn together, at the end of the turn.
+
+**Session start (MaxiBot).** The robot turns its head toward the wake word and
+stays silent. When the session is ready, the gateway takes frames from
+`http://<ROBOT_HOST>/jpg`:
+
+1. If the frame is dark (mean gray level below 60), it turns the IR LEDs on.
+2. It centers the head on the largest face, pan and tilt, in up to 3 steps
+   (16 px per degree, measured on MaxiBot's camera). The sound direction often
+   overshoots and gives no tilt; with no face, the head stays where the sound
+   pointed it.
+3. It turns the IR LEDs back off.
+4. If a face was recognized, Gemini greets with only "Da, <name in the
+   vocative>" (for example "Da, Rado"); otherwise the robot plays its chime.
+
+**Remember me.** Say "Zapamti me" ("Remember me"). Gemini asks for your name and
+calls the built-in `show_name` tool, which shows it big on the robot screen,
+then asks whether it is written correctly. After you confirm, it calls
+`remember_face`, which stores the camera frame under that name via `/enroll`
+(exactly one face must be in view). Saying it again adds another photo for the
+same name, which helps recognition in other light or with glasses.
+
+Built-in tools: `people_present`, `set_language`, `show_name`,
+`remember_face`. Command tools in `server/commands/`: `time` (big clock on the
+robot for 5 s), `weather` (Novi Sad, Open-Meteo), `light_on` and `light_off`
+(the robot's night lamp).
+
 The `ready` message carries a `session` id; `POST /snapshot?session=<id>` with
 `X-API-Key` and a raw JPEG body runs face recognition
 for that session, like a WebSocket `snapshot`. The result stays on the gateway:
@@ -218,9 +247,11 @@ Gemini speaks Serbian (Latin script) by default. When the user speaks English
 the last language in `server/language.json` and starts every new conversation in it.
 
 **MaxiBot page:** `/maxibot` shows the robot's MJPEG stream
-(`http://<ROBOT_HOST>:81/stream`, loaded by the browser straight from the robot)
-and pan/tilt sliders. Head commands go through the server
-(`POST /maxibot/command`) to the robot's `GET /command?cmd=...` console.
+(`http://<ROBOT_HOST>:81/stream`, loaded by the browser straight from the robot),
+its firmware version, pan and tilt sliders with a Center button, an LCD
+backlight slider (saved on the robot), and an IR LEDs switch. Commands go
+through the server (`POST /maxibot/command`) to the robot's
+`GET /command?cmd=...` console.
 
 Each `server/commands/<name>.py` with a `DESCRIPTION` string and a `run()`
 function returning text becomes a Gemini tool named `<name>`. When a request
